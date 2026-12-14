@@ -122,6 +122,7 @@ typedef struct sl_options {
     uint32_t bitrate;
     int      minqp;
     int      audio;
+    int      audio_drain;   /* local addition: drain audio every N video frames, 0 = never */
 } sl_options;
 
 extern sl_state g;

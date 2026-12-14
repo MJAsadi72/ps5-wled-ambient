@@ -40,6 +40,7 @@ void config_defaults(wa_config *cfg)
     cfg->capture_bitrate = 10000000u;
     cfg->decode_threads = 1;
     cfg->sample_hz = 8.0f;
+    cfg->capture_audio_drain = 1;
     cfg->hfr_off = 1;
     cfg->idle_timeout_s = 15;
     cfg->webui_enable = 1;
@@ -205,6 +206,10 @@ static int apply(wa_config *cfg, const char *key, char *val)
     } else if (!strcmp(key, "sample_hz")) {
         if (parse_float(val, &cfg->sample_hz, 1.0f, 60.0f))
             return -1;
+    } else if (!strcmp(key, "capture_audio_drain")) {
+        if (parse_int(val, &n, 0, 600))
+            return -1;
+        cfg->capture_audio_drain = (int)n;
     } else if (!strcmp(key, "hfr_off")) {
         if (parse_int(val, &n, 0, 1))
             return -1;
@@ -382,6 +387,7 @@ int config_save(const char *path, const wa_config *cfg, char *err, size_t errlen
             "capture_bitrate=%u\n"
             "decode_threads=%d\n"
             "sample_hz=%.1f\n"
+            "capture_audio_drain=%d\n"
             "hfr_off=%d\n"
             "idle_timeout_s=%d\n\n"
             "[webui]\n"
@@ -397,7 +403,7 @@ int config_save(const char *path, const wa_config *cfg, char *err, size_t errlen
             cfg->color_order, cfg->brightness, cfg->min_brightness, cfg->saturation, cfg->letterbox,
             cfg->update_hz, cfg->smoothing_ms, cfg->config_reload_s, cfg->capture, cfg->capture_file,
             cfg->capture_height, (unsigned)cfg->capture_bitrate, cfg->decode_threads, cfg->sample_hz,
-            cfg->hfr_off,
+            cfg->capture_audio_drain, cfg->hfr_off,
             cfg->idle_timeout_s, cfg->webui_enable, (unsigned)cfg->webui_port, cfg->auto_start_live);
     fclose(f);
     (void)err;

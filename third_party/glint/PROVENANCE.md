@@ -34,11 +34,14 @@ files:
   Glint's 1080p, tries several OpenVideo configurations at startup with a 1080p
   fallback, and resets capture state in `sl_capture_start()` / `sl_capture_stop()`
   so capture can be stopped and started again. It also counts frames, audio
-  drains and `ReadVideo` wait times for `sl_capture_get_counts()`.
+  drains and `ReadVideo` wait times for `sl_capture_get_counts()`, drains the
+  audio every `sl_opts.audio_drain` video frames instead of after each one, and
+  with `SL_AMBIENT` defined no longer copies the PCM out of the target process.
 - `inject.c`: with `SL_AMBIENT` defined, `wait_stop_sig()` polls at a coarser
   interval once a call blocks, which saves CPU while waiting on `ReadVideo`.
   `inj_call_fast()` raises the payload's ptrace credentials once for its setup
   requests and once for its teardown, instead of around every single request,
   and retries a failed credential restore. `sl_inject_get_counts()` reports the
   ptrace requests, credential changes and polls made.
-- `inject.h`, `glint.h`: declare the two counter functions above.
+- `inject.h`, `glint.h`: declare the two counter functions above, and `glint.h`
+  adds `audio_drain` to `sl_options`.

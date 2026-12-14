@@ -824,7 +824,14 @@ attempt_failed:
     unsigned frames = 0;
     unsigned failures = 0;
     intptr_t read_audio = sl_resolve_in(ctx.target_pid, "libSceAvcap2.sprx", "sceAvcap2ReadAudio");
+#ifdef SL_AMBIENT
+    /* This build discards the sound: the audio is drained but never copied out. */
+    uint8_t *pcm = NULL;
+    const int copy_pcm = 0;
+#else
     uint8_t *pcm = malloc(0x10000);
+    const int copy_pcm = 1;
+#endif
     sl_audio_configure("pcm_f32le", 2, 48000);
     while (g.running) {
         /* A profile or restart request ends this session; the reopen loop services it. */
@@ -911,13 +918,17 @@ attempt_failed:
         uint32_t pts = (uint32_t)((uint64_t)now.tv_sec * 90000 + (uint64_t)now.tv_nsec / 11111);
         sl_h264_publish(frame, (size_t)size, pts);
 
-        /* Drain audio after each video frame: ReadAudio(handle, buf, 0x10000, meta, 1, 0). */
-        for (int k = 0; read_audio && pcm && k < 8; k++) {
+        /* Drain audio after every sl_opts.audio_drain video frames (1: after
+         * each one, 0: never): ReadAudio(handle, buf, 0x10000, meta, 1, 0). */
+        int due = sl_opts.audio_drain > 0 && frames % (unsigned)sl_opts.audio_drain == 0;
+        for (int k = 0; due && read_audio && (pcm || !copy_pcm) && k < 8; k++) {
             uint64_t ra_args[6] = { audio_handle, (uint64_t)buf, 0x10000, (uint64_t)(ctx.scratch + 0x500), 1, 0 };
             int64_t n = sl_inject_call_fast(&ctx, read_audio, ra_args);
             if (n == SL_CALL_ERROR || n <= 0 || n > 0x10000) break;
-            if (sl_inject_read_at(&ctx, (intptr_t)buf, pcm, (size_t)n) != 0) break;
-            sl_audio_publish(pcm, (size_t)n, pts);
+            if (copy_pcm) {
+                if (sl_inject_read_at(&ctx, (intptr_t)buf, pcm, (size_t)n) != 0) break;
+                sl_audio_publish(pcm, (size_t)n, pts);
+            }
             g_count_audio++;
             g_count_audio_bytes += (uint64_t)n;
         }

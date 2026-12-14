@@ -44,6 +44,7 @@ typedef struct wa_config {
     uint32_t capture_bitrate;
     int      decode_threads;
     float    sample_hz;
+    int      capture_audio_drain; /* drain the encoder's audio every N video frames; 0 = never */
     int      hfr_off;
     int      idle_timeout_s;
 

@@ -13,3 +13,8 @@
   quarter of the kernel calls it used to (25 instead of 91 when measured in a
   host simulation of the injector), because the payload now raises its ptrace
   credentials once per group of requests instead of once per request.
+- New setting `capture_audio_drain` (`[capture]`, default 1): the encoder's
+  audio is drained every N video frames instead of after each one; 0 never
+  drains it. The ambient light does not use the sound, so this only changes
+  how often the payload reads and discards it. The audio is no longer copied
+  out of the encoder process.

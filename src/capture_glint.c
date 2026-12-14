@@ -36,6 +36,7 @@ sl_options sl_opts = {
     .bitrate = 10000000u,
     .minqp = 18,
     .audio = 1,   /* the backend always opens the audio companion; we drop it */
+    .audio_drain = 1,
 };
 
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -275,6 +276,7 @@ static int glint_start(const wa_config *cfg, wa_frame_cb cb, void *user)
     g_threads = cfg->decode_threads;
     g_key_period_ms = (unsigned)(1000.0f / cfg->sample_hz);
     sl_opts.bitrate = cfg->capture_bitrate;
+    sl_opts.audio_drain = cfg->capture_audio_drain > 0 ? cfg->capture_audio_drain : 0;
     if (cfg->capture_height == 720 || cfg->capture_height == 1080 || cfg->capture_height == 1440)
         sl_opts.height = (uint16_t)cfg->capture_height;
     else
@@ -295,8 +297,15 @@ static int glint_start(const wa_config *cfg, wa_frame_cb cb, void *user)
         wa_log("capture: could not start Glint's capture thread");
         return -1;
     }
-    wa_log("capture: console encoder via libSceAvcap2, target %dp, IDR every %u ms, %u bit/s",
-           cfg->capture_height, g_key_period_ms, (unsigned)cfg->capture_bitrate);
+    char drain[32];
+    if (sl_opts.audio_drain <= 0)
+        snprintf(drain, sizeof(drain), "off");
+    else if (sl_opts.audio_drain == 1)
+        snprintf(drain, sizeof(drain), "every frame");
+    else
+        snprintf(drain, sizeof(drain), "every %d frames", sl_opts.audio_drain);
+    wa_log("capture: console encoder via libSceAvcap2, target %dp, IDR every %u ms, %u bit/s, audio drain %s",
+           cfg->capture_height, g_key_period_ms, (unsigned)cfg->capture_bitrate, drain);
     return 0;
 }
 

@@ -36,6 +36,9 @@ capture_height=720
 capture_bitrate=10000000
 decode_threads=1
 sample_hz=12
+# The sound is not used. Drain the encoder's audio every N video frames
+# (1 = after each frame, 0 = never). A higher N costs less CPU.
+capture_audio_drain=1
 hfr_off=1
 idle_timeout_s=15
 

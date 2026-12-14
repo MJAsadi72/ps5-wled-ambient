@@ -66,7 +66,7 @@ See [`config/wled_ambient.ini.example`](config/wled_ambient.ini.example). Keys m
 | `layout` | `led_start_corner=bottom_center`, per-side counts, `led_offset`, `scan_depth` |
 | `color` | `color_order`, `brightness`, `saturation`, `letterbox` |
 | `timing` | `update_frequency_hz`, `smoothing_ms` (both capped at 60 Hz with encoder) |
-| `capture` | `capture_height` (720 / 1080 / **1440 experimental**), `sample_hz`, `capture_bitrate`, `hfr_off`, `idle_timeout_s` |
+| `capture` | `capture_height` (720 / 1080 / **1440 experimental**), `sample_hz`, `capture_bitrate`, `capture_audio_drain`, `hfr_off`, `idle_timeout_s` |
 | `webui` | `webui_enable`, `webui_port`, `auto_start_live` (begin capture when payload loads) |
 
 Live reload: change `config_reload_check_seconds` (default 5).
