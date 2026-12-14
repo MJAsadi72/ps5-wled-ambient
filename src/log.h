@@ -1,0 +1,25 @@
+#ifndef WA_LOG_H
+#define WA_LOG_H
+
+#include <stdint.h>
+
+/* Data folder on the console (config.ini, log.txt, stop file). */
+#ifdef WA_PS5
+#define WA_DATA_DIR "/data/wled-ambient"
+#else
+#define WA_DATA_DIR "."
+#endif
+
+void wa_log_open(const char *path);
+void wa_log_close(void);
+
+/* One line to the log file and stderr. */
+void wa_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* A pop-up on the console (stderr on the host build), also logged. */
+void wa_notify(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+uint64_t wa_now_ms(void);
+void wa_sleep_ms(unsigned ms);
+
+#endif

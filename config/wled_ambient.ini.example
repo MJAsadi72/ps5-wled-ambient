@@ -1,0 +1,45 @@
+# Copy to /data/wled-ambient/config.ini on the PS5 (FTP), or use the Web UI at http://<ps5-ip>:8240/
+# LED counts must match your WLED "Length" (top+right+bottom+left). Universal Ambient Light layout test helps.
+
+[network]
+wled_host=192.168.1.100
+wled_port=4048
+
+[layout]
+# Start: top_left, top_right, bottom_left, bottom_right, bottom_center (or bottom_middle)
+led_start_corner=bottom_center
+led_direction=clockwise
+# Example ~207 LEDs — replace with your measured counts:
+led_count_top=52
+led_count_right=26
+led_count_bottom=103
+led_count_left=26
+led_offset=0
+scan_depth=2
+
+[color]
+color_order=RGB
+brightness=1.0
+min_brightness=0.0
+saturation=1.15
+letterbox=1
+
+[timing]
+update_frequency_hz=60
+smoothing_ms=120
+config_reload_check_seconds=5
+
+[capture]
+capture=glint
+capture_file=
+capture_height=720
+capture_bitrate=10000000
+decode_threads=1
+sample_hz=12
+hfr_off=1
+idle_timeout_s=15
+
+[webui]
+webui_enable=1
+webui_port=8240
+auto_start_live=1

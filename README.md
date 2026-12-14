@@ -1,0 +1,89 @@
+# PS5 WLED Ambient
+
+Design and implementation status: [`docs/PLAN.md`](docs/PLAN.md).
+
+Console-only ambilight for a **jailbroken PS5**: captures the system encoder picture (same path as [Glint](https://github.com/MiladRTX/Glint) and [ps5-hue-ambient](https://github.com/marioRelajao/ps5-hue-ambient)), samples your **per-edge LED layout**, and streams to **WLED over DDP**. No PC in the loop.
+
+Pairs with [Universal Ambient Light](https://github.com/vasmarfas/universal-ambient-light) on Android/TV for calibration: copy your WLED IP, color order, and LED counts into this project’s config (or use the built-in Web UI).
+
+## What you need
+
+- Jailbroken PS5 (tested path: **firmware 12.70** — run the [Glint](https://github.com/MiladRTX/Glint) gate test first on your FW)
+- WLED on the same LAN (DDP port **4048** by default)
+- LED layout: any total up to **512** LEDs (`led_count_top/right/bottom/left` must sum to WLED length)
+- **Start anywhere on the frame**: `led_start_corner` = `top_left`, `top_right`, `bottom_left`, `bottom_right`, or `bottom_center` (alias `bottom_middle`), with `led_direction` = `clockwise` or `counterclockwise` — same options as Universal Ambient Light
+- Linux build host with [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk)
+
+## Quick start (console)
+
+1. **Glint gate (once):** After jailbreak, load **Glint** from Home, open `http://<ps5-ip>:7231`. If there is no picture, fix capture before this project. Reboot before step 2.
+2. Build and send the ELF (see [Build](#build)), or copy from a release.
+3. From **Home**, load **`WledAmbient-1.0.0-ps5.elf`** — it starts **stopped**; the Web UI stays up.
+4. Open **`http://<ps5-ip>:8240/`** — set WLED IP and LED counts on the layout screen, **Save**, then **Preview layout** (solid edge colours) or **Start ambilight** (live capture). **Stop** turns the strip off without exiting the payload.
+
+### Web UI
+
+Visual layout editor (TV + strip preview): corner start, per-side LED counts, direction, offset, and colour tuning. Status shows `stopped`, `layout_test`, or `live`.
+
+Config file path: `/data/wled-ambient/config.ini`  
+Log: `/data/wled-ambient/log.txt`  
+Stop: upload an empty file to `/data/wled-ambient/stop` (FTP)
+
+### Payload Manager
+
+- `WledAmbient-1.0.0-ps5.elf` → `/data/pldmgr/payloads/local/wledambient/`
+- **Active Processes** lists the running payload as **`WledAmbient.elf`** (process name must end in `.elf` for [Payload Manager](https://github.com/itsPLK/ps5-payload-manager); no need for “show all system processes” when this build is loaded).
+
+Or: `nc -q0 <ps5-ip> 9021 < WledAmbient-1.0.0-ps5.elf`
+
+**Do not** run Glint and WledAmbient at the same time (one encoder consumer).
+
+## Build
+
+```sh
+export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk
+cd ps5-wled-ambient
+make deps          # FFmpeg for PS5, once (~minutes)
+make               # build/WledAmbient-1.0.0-ps5.elf
+make deploy PS5_HOST=192.168.x.x
+```
+
+Host tests (layout math, no console):
+
+```sh
+make -f Makefile.host check
+# Full host binary (needs: make -f Makefile.host deps):
+make -f Makefile.host deps && make -f Makefile.host
+```
+
+## Configuration
+
+See [`config/wled_ambient.ini.example`](config/wled_ambient.ini.example). Keys match PS4-Ambilight / Universal Ambient Light ideas:
+
+| Section | Important keys |
+|---------|------------------|
+| `network` | `wled_host`, `wled_port` |
+| `layout` | `led_start_corner=bottom_center`, per-side counts, `led_offset`, `scan_depth` |
+| `color` | `color_order`, `brightness`, `saturation`, `letterbox` |
+| `timing` | `update_frequency_hz`, `smoothing_ms` (both capped at 60 Hz with encoder) |
+| `capture` | `capture_height` (720 / 1080 / **1440 experimental**), `sample_hz`, `capture_bitrate`, `hfr_off`, `idle_timeout_s` |
+| `webui` | `webui_enable`, `webui_port`, `auto_start_live` (begin capture when payload loads) |
+
+Live reload: change `config_reload_check_seconds` (default 5).
+
+## Limits
+
+- **60 Hz** encoder capture (same as Glint). Payload can turn **120 Hz Output** off while running.
+- **HDR:** encoder is SDR; colors follow that picture, not the TV’s HDR tone map.
+- **Home mid-game:** capture may stop until reboot (Glint-class issue); lights idle after `idle_timeout_s`.
+- **Firmware:** Glint officially tested on 13.60; community reports on 12.40. **12.70:** use Glint gate on your console.
+
+## Related projects
+
+- [PS4-Ambilight](https://github.com/mitchshimy/PS4-Ambilight) — GoldHEN plugin + WLED (PS4)
+- [ps5-hue-ambient](https://github.com/marioRelajao/ps5-hue-ambient) — same capture stack, Philips Hue output
+- [Glint](https://github.com/MiladRTX/Glint) — encoder reference
+
+## License
+
+GPL-3.0 — see `LICENSE` and `THIRD_PARTY_NOTICES.md`.

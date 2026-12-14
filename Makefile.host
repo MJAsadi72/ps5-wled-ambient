@@ -1,0 +1,49 @@
+# Linux host build and smoke tests (no PS5 SDK).
+#
+#   make -f Makefile.host deps
+#   make -f Makefile.host
+#   make -f Makefile.host check
+
+DEPS := deps/host
+OUT  := build-host
+CC   ?= cc
+
+COMMON := -O2 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Isrc -Ithird_party/glint
+
+CORE := src/config.c src/runtime.c src/service.c src/log.c src/stop.c src/hfr.c src/ddp.c src/led_layout.c \
+        src/layout_test.c src/color.c src/sampler.c src/webui.c src/capture_common.c \
+        src/capture_test.c
+
+FAKE_CONSOLE := $(OUT)/wled-ambient-fakeconsole
+
+all: $(OUT)/wled-ambient $(OUT)/test_led_layout $(FAKE_CONSOLE)
+
+deps: $(DEPS)/lib/libavcodec.a
+
+$(DEPS)/lib/libavcodec.a:
+	scripts/build-ffmpeg.sh host
+
+$(OUT)/wled-ambient: src/main.c $(CORE) src/capture_file.c src/h264dec.c
+	@mkdir -p $(OUT)
+	$(CC) $(COMMON) -DWA_HAVE_DECODER -o $@ src/main.c $(CORE) src/capture_file.c src/h264dec.c \
+	    -L$(DEPS)/lib -lavcodec -lavutil -lpthread -lm
+
+$(OUT)/test_led_layout: tests/test_led_layout.c src/config.c src/led_layout.c
+	@mkdir -p $(OUT)
+	$(CC) $(COMMON) -Wno-unused-parameter -o $@ tests/test_led_layout.c src/config.c src/led_layout.c
+
+# Console capture path on Linux (fake encoder). Run with WA_FAKE_H264=path/to/file.h264
+$(FAKE_CONSOLE): src/main.c $(CORE) src/capture_glint.c src/capture_file.c src/h264dec.c \
+                  tests/fake_glint_backend.c
+	@mkdir -p $(OUT)
+	$(CC) $(COMMON) -DWA_HAVE_DECODER -DWA_HAVE_GLINT -o $@ \
+	    src/main.c $(CORE) src/capture_glint.c src/capture_file.c src/h264dec.c \
+	    tests/fake_glint_backend.c -L$(DEPS)/lib -lavcodec -lavutil -lpthread -lm
+
+check: $(OUT)/test_led_layout
+	$(OUT)/test_led_layout
+
+clean:
+	rm -rf $(OUT)
+
+.PHONY: all deps check clean
