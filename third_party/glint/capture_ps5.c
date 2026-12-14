@@ -65,6 +65,27 @@ static void cap_log(const char *fmt, ...)
     fflush(g_cap_log);
 }
 
+/* Local addition: counters behind sl_capture_get_counts(). Only the capture
+ * thread updates them; another thread reads them for the periodic log. */
+static _Atomic uint64_t g_count_frames, g_count_audio, g_count_audio_bytes, g_count_rv_ms_sum;
+static _Atomic uint32_t g_count_rv_ms_max;
+
+void sl_capture_get_counts(sl_capture_counts *out)
+{
+    sl_inject_counts inj;
+    sl_inject_get_counts(&inj);
+    out->frames = g_count_frames;
+    out->calls = inj.calls;
+    out->ptrace_steps = inj.ptrace_steps;
+    out->cred_changes = inj.cred_changes;
+    out->polls = inj.polls;
+    out->audio_drains = g_count_audio;
+    out->audio_bytes = g_count_audio_bytes;
+    out->call_ms_sum = g_count_rv_ms_sum;
+    out->call_ms_max = g_count_rv_ms_max;
+    g_count_rv_ms_max = 0;
+}
+
 typedef struct {
     uint64_t size;
     uint32_t bitrate;
@@ -829,7 +850,11 @@ attempt_failed:
          * close and reopen is refused at Start too. One session per boot. */
 
         uint64_t rv_args[6] = { session, (uint64_t)frame_buf, 0x100000, (uint64_t)meta_at, 0 };
+        uint64_t rv_t0 = sl_now_ms();
         int64_t size = sl_inject_call_fast(&ctx, read_video, rv_args);
+        uint32_t rv_ms = (uint32_t)(sl_now_ms() - rv_t0);
+        g_count_rv_ms_sum += rv_ms;
+        if (rv_ms > g_count_rv_ms_max) g_count_rv_ms_max = rv_ms;
 #ifdef SL_FORCE_STALL
         size = SL_CALL_ERROR;  /* test build only: force the stall path */
 #endif
@@ -844,6 +869,7 @@ attempt_failed:
             continue;
         }
         failures = 0;
+        g_count_frames++;
 
         /* The header blob can lag a resize until the encoder has produced an IDR: refresh SPS/PPS then. */
         if (stale_sps && (frame[4] & 0x1f) == 5) {
@@ -892,6 +918,8 @@ attempt_failed:
             if (n == SL_CALL_ERROR || n <= 0 || n > 0x10000) break;
             if (sl_inject_read_at(&ctx, (intptr_t)buf, pcm, (size_t)n) != 0) break;
             sl_audio_publish(pcm, (size_t)n, pts);
+            g_count_audio++;
+            g_count_audio_bytes += (uint64_t)n;
         }
         if (frames++ < 3) cap_log("live frame %u size=%lld nal=0x%02x\n", frames, (long long)size, frame[4] & 0x1f);
     }

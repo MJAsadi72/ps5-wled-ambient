@@ -260,8 +260,8 @@ static void tick_live(const wa_capture *cap, float current[][3], uint8_t *out, u
     if (now >= *next_status) {
         float top, bottom;
         sampler_last_crop(&top, &bottom);
-        wa_log("status: %lu sends, %lu frames, svc=live, crop %.0f%%-%.0f%%", *sends, frames,
-               (double)(top * 100), (double)(bottom * 100));
+        wa_log("status: %lu sends, %lu frames, svc=live, crop %.0f%%-%.0f%%, cpu %.1f%%", *sends, frames,
+               (double)(top * 100), (double)(bottom * 100), (double)wa_cpu_load_percent());
         *next_status = now + 30000;
     }
 

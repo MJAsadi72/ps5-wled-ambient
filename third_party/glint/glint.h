@@ -153,6 +153,23 @@ int  sl_capture_start(void);
 void sl_capture_stop(void);
 int  sl_capture_failed(void);   /* the encoder refused for good: quit instead of waiting */
 
+/* Local addition: what the capture thread did, for the payload's periodic
+ * line. Totals since the payload started, except call_ms_max, which is the
+ * slowest ReadVideo since the previous call and resets here. */
+typedef struct sl_capture_counts {
+    uint64_t frames;        /* pictures fetched from the encoder */
+    uint64_t calls;         /* remote calls into the target process */
+    uint64_t ptrace_steps;
+    uint64_t cred_changes;
+    uint64_t polls;
+    uint64_t audio_drains;  /* ReadAudio calls */
+    uint64_t audio_bytes;   /* bytes they returned */
+    uint64_t call_ms_sum;   /* wall time spent in ReadVideo calls */
+    uint32_t call_ms_max;
+} sl_capture_counts;
+
+void sl_capture_get_counts(sl_capture_counts *out);
+
 /* ---- helpers ---- */
 uint64_t sl_now_ms(void);
 void sl_sleep_ms(unsigned ms);

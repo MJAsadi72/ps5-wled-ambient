@@ -133,3 +133,10 @@ int sl_capture_failed(void)
 {
     return 0;
 }
+
+/* The fake encoder makes no remote calls, so only the frame count is real. */
+void sl_capture_get_counts(sl_capture_counts *out)
+{
+    memset(out, 0, sizeof(*out));
+    out->frames = g_published;
+}

@@ -58,4 +58,15 @@ int sl_inject_write_at(sl_inject *ctx, intptr_t addr, const void *buf, size_t le
 /* Detach and resume the target. */
 void sl_inject_end(sl_inject *ctx);
 
+/* Local addition: work counters for the payload's periodic capture line.
+ * Totals since the payload started; only the capture thread updates them. */
+typedef struct sl_inject_counts {
+    uint64_t calls;        /* remote calls attempted */
+    uint64_t ptrace_steps; /* ptrace requests issued */
+    uint64_t cred_changes; /* times the payload's credentials were raised for ptrace and restored */
+    uint64_t polls;        /* waitpid() polls spent waiting for a remote call to trap */
+} sl_inject_counts;
+
+void sl_inject_get_counts(sl_inject_counts *out);
+
 #endif

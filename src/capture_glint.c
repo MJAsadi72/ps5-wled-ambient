@@ -14,6 +14,7 @@
  *     which keeps the CPU cost to a few small software decodes per second).
  */
 #include "capture.h"
+#include "cpu_load.h"
 #include "h264dec.h"
 #include "log.h"
 
@@ -57,6 +58,31 @@ static volatile int g_error_notified;
 /* Counters for the periodic log line. */
 static unsigned long g_frames_in, g_idr_in, g_decoded, g_dropped;
 static uint64_t g_decode_ms;
+
+/* Second periodic line: what the capture thread spent since the previous one. */
+static sl_capture_counts g_prev_counts;
+static uint64_t g_prev_counts_ms;
+
+static void log_capture_counts(uint64_t now)
+{
+    sl_capture_counts c;
+    sl_capture_get_counts(&c);
+    double sec = g_prev_counts_ms ? (double)(now - g_prev_counts_ms) / 1000.0 : 0.0;
+    if (sec > 0.0) {
+        uint64_t frames = c.frames - g_prev_counts.frames;
+        uint64_t rv_ms = c.call_ms_sum - g_prev_counts.call_ms_sum;
+#define PER_SEC(field) ((double)(c.field - g_prev_counts.field) / sec)
+        wa_log("capture: %.1f frames/s, trampoline %.1f calls/s, %.0f ptrace/s, %.0f cred/s, "
+               "%.0f polls/s, audio %.1f drains/s (%.0f KB/s), ReadVideo %.1f ms avg, %u ms max, cpu %.1f%%",
+               PER_SEC(frames), PER_SEC(calls), PER_SEC(ptrace_steps), PER_SEC(cred_changes),
+               PER_SEC(polls), PER_SEC(audio_drains), PER_SEC(audio_bytes) / 1024.0,
+               frames ? (double)rv_ms / (double)frames : 0.0, (unsigned)c.call_ms_max,
+               (double)wa_cpu_load_percent());
+#undef PER_SEC
+    }
+    g_prev_counts = c;
+    g_prev_counts_ms = now;
+}
 
 int sl_server_start(uint16_t port, uint32_t bitrate, uint16_t height, uint32_t fps,
                     const uint8_t *sps, size_t sps_len, const uint8_t *pps, size_t pps_len)
@@ -186,6 +212,8 @@ static void *decoder_main(void *arg)
     uint8_t *au = NULL;
     size_t au_cap = 0;
     uint64_t last_stats = wa_now_ms();
+    sl_capture_get_counts(&g_prev_counts);
+    g_prev_counts_ms = last_stats;
 
     for (;;) {
         pthread_mutex_lock(&g_lock);
@@ -227,6 +255,7 @@ static void *decoder_main(void *arg)
             wa_log("capture: %lu frames, %lu IDR, %lu decoded (%.1f ms avg), %lu dropped",
                    g_frames_in, g_idr_in, g_decoded,
                    g_decoded ? (double)g_decode_ms / (double)g_decoded : 0.0, g_dropped);
+            log_capture_counts(now);
             last_stats = now;
         }
     }

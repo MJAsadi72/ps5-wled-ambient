@@ -18,6 +18,18 @@
 
 #define SYS_PTRACE 26
 
+/* Local addition: counters behind sl_inject_get_counts(). Only the capture
+ * thread updates them; another thread reads them for the periodic log. */
+static _Atomic uint64_t g_count_calls, g_count_steps, g_count_cred, g_count_polls;
+
+void sl_inject_get_counts(sl_inject_counts *out)
+{
+    out->calls = g_count_calls;
+    out->ptrace_steps = g_count_steps;
+    out->cred_changes = g_count_cred;
+    out->polls = g_count_polls;
+}
+
 /*
  * Authid temporarily installed on the payload process while it attaches to
  * a system process as a debugger. The payload keeps its original authid in
@@ -63,6 +75,9 @@ static long inj_ptrace(int req, pid_t pid, void *addr, int data)
         kernel_set_ucred_authid(self, saved_authid);
         return -1;
     }
+
+    g_count_steps++;
+    g_count_cred++;
 
     errno = 0;
     long rc = syscall(SYS_PTRACE, req, pid, addr, data);
@@ -353,6 +368,7 @@ static int wait_stop_sig(pid_t pid, int timeout_ms, int *sig)
     clock_gettime(CLOCK_MONOTONIC, &t0);
     for (;;) {
         int status = 0;
+        g_count_polls++;
         pid_t r = waitpid(pid, &status, WNOHANG | WUNTRACED);
         if (r == pid) {
             if ((status & 0x7f) != 0x7f) return -1;
@@ -395,6 +411,7 @@ static int64_t now_ms(void)
 int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int save_fp)
 {
     if (!ctx || ctx->quarantined || !fn) return SL_CALL_ERROR;
+    g_count_calls++;
 
     ctx->stage = "ensure-stopped";
     if (sl_inject_ensure_stopped(ctx) != 0) return SL_CALL_ERROR;
