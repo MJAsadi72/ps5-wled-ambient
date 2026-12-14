@@ -402,8 +402,12 @@ static int io_xfer(int op, pid_t pid, intptr_t addr, void *buf, size_t len)
 /*
  * Wait up to timeout_ms for a stop. Returns 0 and sets *sig on stop,
  * 1 if the target is still running at the deadline, -1 on wait error.
+ * delay_ms is slept once before the first poll (local addition), for a
+ * call that is known to take about that long. The deadline counts from
+ * entry, so a delay can shorten the polling but never push the deadline
+ * out, and the stall kick that follows a timed-out wait stays on time.
  */
-static int wait_stop_sig(pid_t pid, int timeout_ms, int *sig)
+static int wait_stop_sig(pid_t pid, int timeout_ms, int *sig, int delay_ms)
 {
     /* Poll finely at first: most calls (ReadAudio, or ReadVideo with a frame
      * ready) finish within microseconds, and a flat 5 ms sleep added up to
@@ -412,6 +416,8 @@ static int wait_stop_sig(pid_t pid, int timeout_ms, int *sig)
      * for a frame time; after that, back off. */
     struct timespec t0, t;
     clock_gettime(CLOCK_MONOTONIC, &t0);
+    if (delay_ms >= timeout_ms) delay_ms = timeout_ms - 1;
+    if (delay_ms > 0) usleep((useconds_t)delay_ms * 1000);
     for (;;) {
         int status = 0;
         g_count_polls++;
@@ -456,8 +462,12 @@ static int64_t now_ms(void)
  *
  * The ptrace requests run inside credential windows (see sl_cred): one for
  * the setup and one for the teardown.
+ *
+ * expect_ms > 0 tells the injector that the call takes about that long
+ * (ReadVideo waiting for the next frame): the first poll for its result
+ * is delayed by that much. inj_call_fast() passes 0, which polls at once.
  */
-int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int save_fp)
+int64_t inj_call_wait(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int save_fp, int expect_ms)
 {
     if (!ctx || ctx->quarantined || !fn) return SL_CALL_ERROR;
     g_count_calls++;
@@ -558,6 +568,8 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
     int kicked = 0;
     int restarts = 0;
     struct reg cur;
+    /* The expected duration is slept once, before the very first poll. */
+    int first_wait_ms = expect_ms > 0 ? expect_ms : 0;
 
     /* No window while the target runs: each pass opens one only once it has
      * stopped, to read the registers and either collect the result or
@@ -569,7 +581,8 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
         int remaining = (int)(deadline - now_ms());
         if (remaining > 250) remaining = 250;
 
-        int w = wait_stop_sig(pid, remaining, &sig);
+        int w = wait_stop_sig(pid, remaining, &sig, first_wait_ms);
+        first_wait_ms = 0;
         if (w < 0) break;
         if (w > 0) {
             if (!kicked) {
@@ -613,7 +626,7 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
         ctx->stage = "timeout-stop";
         kill(pid, SIGSTOP);
         int sig = 0;
-        if (wait_stop_sig(pid, 2000, &sig) == 0) ctx->running = 0;
+        if (wait_stop_sig(pid, 2000, &sig, 0) == 0) ctx->running = 0;
     }
 
     /* Restore window: the target is stopped. After a successful call the
@@ -646,6 +659,11 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
     ctx->stage = "complete";
     if (!window_ok || !regs_ok || !fp_ok || !prot_ok) return SL_CALL_ERROR;
     return ok ? result : SL_CALL_ERROR;
+}
+
+int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int save_fp)
+{
+    return inj_call_wait(ctx, fn, args, save_fp, 0);
 }
 
 int64_t sl_inject_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6])

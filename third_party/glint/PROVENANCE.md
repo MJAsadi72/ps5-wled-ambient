@@ -41,7 +41,11 @@ files:
   interval once a call blocks, which saves CPU while waiting on `ReadVideo`.
   `inj_call_fast()` raises the payload's ptrace credentials once for its setup
   requests and once for its teardown, instead of around every single request,
-  and retries a failed credential restore. `sl_inject_get_counts()` reports the
-  ptrace requests, credential changes and polls made.
-- `inject.h`, `glint.h`: declare the two counter functions above, and `glint.h`
-  adds `audio_drain` to `sl_options`.
+  and retries a failed credential restore. `inj_call_wait()` is the same call
+  with an expected duration: the first poll for the result is delayed by that
+  much. `sl_inject_get_counts()` reports the ptrace requests, credential
+  changes and polls made.
+- `capture_ps5.c` passes that expected duration for `ReadVideo`: how long the
+  previous calls took, less a margin.
+- `inject.h`, `glint.h`: declare the counter function and `inj_call_wait()`,
+  and `glint.h` adds `audio_drain` to `sl_options`.

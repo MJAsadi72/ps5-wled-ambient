@@ -18,3 +18,9 @@
   drains it. The ambient light does not use the sound, so this only changes
   how often the payload reads and discards it. The audio is no longer copied
   out of the encoder process.
+- Lower CPU load while waiting for a frame: the capture loop tells the
+  injector how long `ReadVideo` usually takes, and the injector sleeps through
+  most of that before it starts polling (9 polls down to 3 for a call blocking
+  for 15 ms, measured in the host simulation of the injector). A frame can
+  now be taken up to about 14 ms later than before, at most, right after the
+  usual call duration changes.

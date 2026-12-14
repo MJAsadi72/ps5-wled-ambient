@@ -824,6 +824,9 @@ attempt_failed:
     unsigned frames = 0;
     unsigned failures = 0;
     intptr_t read_audio = sl_resolve_in(ctx.target_pid, "libSceAvcap2.sprx", "sceAvcap2ReadAudio");
+    /* How long ReadVideo took lately, in eighths of a millisecond. The next
+     * call is not polled before it is due (inj_call_wait). */
+    unsigned rv_avg_x8 = 0;
 #ifdef SL_AMBIENT
     /* This build discards the sound: the audio is drained but never copied out. */
     uint8_t *pcm = NULL;
@@ -858,8 +861,15 @@ attempt_failed:
 
         uint64_t rv_args[6] = { session, (uint64_t)frame_buf, 0x100000, (uint64_t)meta_at, 0 };
         uint64_t rv_t0 = sl_now_ms();
-        int64_t size = sl_inject_call_fast(&ctx, read_video, rv_args);
+        /* Sleep through most of the usual wait, but leave a margin: waking
+         * late only delays the frame, while the encoder keeps running. */
+        int rv_expect_ms = (int)(rv_avg_x8 / 8) - 4;
+        if (rv_expect_ms < 0) rv_expect_ms = 0;
+        if (rv_expect_ms > 12) rv_expect_ms = 12;
+        int64_t size = inj_call_wait(&ctx, read_video, rv_args, 0, rv_expect_ms);
         uint32_t rv_ms = (uint32_t)(sl_now_ms() - rv_t0);
+        rv_avg_x8 -= rv_avg_x8 / 8;
+        rv_avg_x8 += rv_ms;
         g_count_rv_ms_sum += rv_ms;
         if (rv_ms > g_count_rv_ms_max) g_count_rv_ms_max = rv_ms;
 #ifdef SL_FORCE_STALL

@@ -36,6 +36,14 @@ typedef struct sl_inject {
 int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int save_fp);
 int64_t sl_inject_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6]);
 
+/*
+ * Local addition: inj_call_fast() for a call that is known to take about
+ * expect_ms milliseconds (ReadVideo waiting for the next frame). The first
+ * poll for its result waits that long, which saves most of the polls a
+ * blocking call otherwise gets. The call itself is the same.
+ */
+int64_t inj_call_wait(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int save_fp, int expect_ms);
+
 /* Pid of the first process whose name matches, or -1. */
 int sl_find_pid(const char *name);
 
