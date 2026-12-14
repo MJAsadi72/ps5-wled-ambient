@@ -33,7 +33,8 @@ config_reload_check_seconds=5
 capture=glint
 capture_file=
 capture_height=720
-capture_bitrate=10000000
+# Bit/s for the console's encoder. Set once per boot: reboot after changing it.
+capture_bitrate=4000000
 decode_threads=1
 sample_hz=12
 # The sound is not used. Drain the encoder's audio every N video frames

@@ -37,7 +37,7 @@ void config_defaults(wa_config *cfg)
     snprintf(cfg->capture, sizeof(cfg->capture), "test");
 #endif
     cfg->capture_height = 720;
-    cfg->capture_bitrate = 10000000u;
+    cfg->capture_bitrate = 4000000u;
     cfg->decode_threads = 1;
     cfg->sample_hz = 8.0f;
     cfg->capture_audio_drain = 1;

@@ -24,3 +24,7 @@
   for 15 ms, measured in the host simulation of the injector). A frame can
   now be taken up to about 14 ms later than before, at most, right after the
   usual call duration changes.
+- Default `capture_bitrate` lowered from 10 Mbit/s to 4 Mbit/s, enough for
+  edge colours at 720p. An existing `config.ini` keeps the value it has.
+  README gains a "Lower CPU load" section for `capture_bitrate`, `sample_hz`
+  and `capture_audio_drain`.

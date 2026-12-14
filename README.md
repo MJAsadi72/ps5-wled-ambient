@@ -71,6 +71,16 @@ See [`config/wled_ambient.ini.example`](config/wled_ambient.ini.example). Keys m
 
 Live reload: change `config_reload_check_seconds` (default 5).
 
+### Lower CPU load
+
+Three `[capture]` settings trade quality for CPU. Change one at a time and compare `cpu` at the end of the `status:` lines in `log.txt` (every 30 s; the payload's own processor time, 100 % = one core):
+
+- `capture_bitrate` (default `4000000`, 4 Mbit/s): the size of the picture stream. The payload copies every frame and decodes only key pictures, so a lower rate means a smaller stream to copy and decode. 4 Mbit/s is enough for edge colours at 720p; raise it for 1080p and up, or if dark scenes look blocky in the lights.
+- `sample_hz` (default `8`): key pictures decoded per second. Each costs a remote call into the encoder and a software decode, so `4` halves that work and the lights follow scene cuts a little more slowly.
+- `capture_audio_drain` (default `1`): the sound is not used, but the encoder's audio is still read after every video frame, at the cost of a remote call each time. `4` reads it every fourth frame, `16` every sixteenth, `0` never.
+
+The encoder takes its bitrate once per boot, so reboot after changing `capture_bitrate`. For `capture_audio_drain`, whether the encoder keeps running with fewer reads can only be seen on a console: go up one step at a time (1 → 4 → 16 → 0), reboot between steps, and stay at the last step where capture kept working.
+
 ## Limits
 
 - **60 Hz** encoder capture (same as Glint). Payload can turn **120 Hz Output** off while running.
