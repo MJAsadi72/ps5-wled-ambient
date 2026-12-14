@@ -1,6 +1,6 @@
 # Vendored from Glint
 
-Files in this folder are copied unmodified from Glint by MiladRTX:
+Files in this folder are copied from Glint by MiladRTX. `capture_ps5.c` and `inject.c` carry local changes, listed under [Local modifications](#local-modifications):
 
 - Repository: https://github.com/MiladRTX/Glint
 - Commit: `e555d23` (Glint 1.3, 31 Oct 2026)
@@ -14,7 +14,7 @@ Files in this folder are copied unmodified from Glint by MiladRTX:
 | `glint.h` | `payload/include/glint.h` |
 
 They drive the console's H.264 encoder (libSceAvcap2) from inside the
-`SceRemotePlay` process through a ptrace trampoline. ps5-hue-ambient does not
+`SceRemotePlay` process through a ptrace trampoline. This project does not
 use Glint's HTTP server: `src/capture_glint.c` implements the small set of
 `sl_*` functions the capture backend calls (stream start, publish H.264,
 keyframe requests, notifications) and turns the encoded frames into pixels.
@@ -24,3 +24,14 @@ Glint's capture log still goes to `/data/glint/capture.log`.
 Glint documents that this capture path has only been tested on firmware 13.60,
 works only while the console outputs 60 Hz, and that the capture approach was
 learned from PBS Studio by seregonwar.
+
+## Local modifications
+
+`capture_ps5.c` and `inject.c` differ from the upstream files:
+
+- `capture_ps5.c`: adds 720p and 1440p (experimental) capture profiles next to
+  Glint's 1080p, tries several OpenVideo configurations at startup with a 1080p
+  fallback, and resets capture state in `sl_capture_start()` / `sl_capture_stop()`
+  so capture can be stopped and started again.
+- `inject.c`: with `SL_AMBIENT` defined, `wait_stop_sig()` polls at a coarser
+  interval once a call blocks, which saves CPU while waiting on `ReadVideo`.

@@ -3,7 +3,7 @@
   Sends a payload to the PS5's ELF loader (the Windows stand-in for "nc ps5 9021 < file").
 
 .EXAMPLE
-  powershell -ExecutionPolicy Bypass -File tools\send-elf.ps1 -Ps5 192.168.1.20 -Elf HueAmbient-test-ps5.elf
+  powershell -ExecutionPolicy Bypass -File tools\send-elf.ps1 -Ps5 192.168.1.20 -Elf WledAmbient-1.0.0-ps5.elf
 #>
 param(
     [Parameter(Mandatory = $true)][string]$Ps5,
@@ -31,7 +31,7 @@ try {
     Start-Sleep -Milliseconds 500
     $tcp.Close()
     Write-Host "Sent $([IO.Path]::GetFileName($path)) ($($bytes.Length) bytes) to ${Ps5}:${Port}."
-    Write-Host "Watch the PS5 for the 'Hue Ambient ... loaded' notification."
+    Write-Host "Watch the PS5 for the 'WLED Ambient ... Web UI ...' notification."
 } catch {
     Write-Host "Error: $($_.Exception.Message)" -ForegroundColor Red
     exit 1

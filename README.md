@@ -18,7 +18,7 @@ Pairs with [Universal Ambient Light](https://github.com/vasmarfas/universal-ambi
 
 1. **Glint gate (once):** After jailbreak, load **Glint** from Home, open `http://<ps5-ip>:7231`. If there is no picture, fix capture before this project. Reboot before step 2.
 2. Build and send the ELF (see [Build](#build)), or copy from a release.
-3. From **Home**, load **`WledAmbient-1.0.0-ps5.elf`** — it starts **stopped**; the Web UI stays up.
+3. From **Home**, load **`WledAmbient-1.0.0-ps5.elf`**. With no WLED IP saved it starts **stopped** and the Web UI stays up; with `auto_start_live=1` (the default) and a WLED IP saved, it starts live right away.
 4. Open **`http://<ps5-ip>:8240/`** — set WLED IP and LED counts on the layout screen, **Save**, then **Preview layout** (solid edge colours) or **Start ambilight** (live capture). **Stop** turns the strip off without exiting the payload.
 
 ### Web UI

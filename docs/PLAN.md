@@ -24,8 +24,7 @@ libSceAvcap2 (Glint) → H.264 IDR (~sample_hz/s) → FFmpeg decode (YUV)
 
 | Artifact | Role |
 |----------|------|
-| `WledAmbient-test-ps5.elf` | Layout test + Web UI; **no** encoder |
-| `WledAmbient-1.0.0-ps5.elf` | Full capture pipeline |
+| `WledAmbient-1.0.0-ps5.elf` | Full capture pipeline; layout test runs from the Web UI |
 
 Data on console: `/data/wled-ambient/` (`config.ini`, `log.txt`, `stop`).
 
@@ -34,7 +33,7 @@ Data on console: `/data/wled-ambient/` (`config.ini`, `log.txt`, `stop`).
 | Phase | Item | Status |
 |-------|------|--------|
 | A | Repo, GPL-3.0, Glint vendored, FFmpeg build scripts | Done |
-| B | DDP, config.ini, led_layout, layout test ELF | Done |
+| B | DDP, config.ini, led_layout, layout test | Done |
 | B | Web UI (plan iteration) | Done |
 | C | capture_glint + h264dec + capture_test/file | Done |
 | C | Host `test_led_layout` | Done |
@@ -51,15 +50,15 @@ make -f Makefile.host deps
 scripts/gen-test-h264.sh
 export WA_FAKE_H264=build-host/test.h264
 # Edit config: capture=glint, wled_host=…
-./build-host/wled-ambient-fakeconsole --seconds 5
+./build-host/wled-ambient-fakeconsole --live --seconds 5
 ```
 
 ## On-console procedure
 
 1. Glint gate: `http://<ps5>:7231` → reboot.
 2. Config via FTP or Web UI (`8240`).
-3. Load **test** ELF from Home → verify strip.
-4. Reboot → load **live** ELF from Home → game at 60 Hz.
+3. Load `WledAmbient-1.0.0-ps5.elf` from Home.
+4. Web UI (`8240`): **Preview layout** to verify the strip, then **Start ambilight** with a game at 60 Hz.
 5. Do not run Glint and WledAmbient together.
 
 ## Non-goals (v1)
