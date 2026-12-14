@@ -1,6 +1,6 @@
 # Vendored from Glint
 
-Files in this folder are copied from Glint by MiladRTX. `capture_ps5.c` and `inject.c` carry local changes, listed under [Local modifications](#local-modifications):
+Files in this folder are copied from Glint by MiladRTX. `capture_ps5.c`, `inject.c`, `inject.h` and `glint.h` carry local changes, listed under [Local modifications](#local-modifications):
 
 - Repository: https://github.com/MiladRTX/Glint
 - Commit: `e555d23` (Glint 1.3, 31 Oct 2026)
@@ -27,11 +27,18 @@ learned from PBS Studio by seregonwar.
 
 ## Local modifications
 
-`capture_ps5.c` and `inject.c` differ from the upstream files:
+`capture_ps5.c`, `inject.c`, `inject.h` and `glint.h` differ from the upstream
+files:
 
 - `capture_ps5.c`: adds 720p and 1440p (experimental) capture profiles next to
   Glint's 1080p, tries several OpenVideo configurations at startup with a 1080p
   fallback, and resets capture state in `sl_capture_start()` / `sl_capture_stop()`
-  so capture can be stopped and started again.
+  so capture can be stopped and started again. It also counts frames, audio
+  drains and `ReadVideo` wait times for `sl_capture_get_counts()`.
 - `inject.c`: with `SL_AMBIENT` defined, `wait_stop_sig()` polls at a coarser
   interval once a call blocks, which saves CPU while waiting on `ReadVideo`.
+  `inj_call_fast()` raises the payload's ptrace credentials once for its setup
+  requests and once for its teardown, instead of around every single request,
+  and retries a failed credential restore. `sl_inject_get_counts()` reports the
+  ptrace requests, credential changes and polls made.
+- `inject.h`, `glint.h`: declare the two counter functions above.

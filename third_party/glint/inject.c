@@ -55,37 +55,82 @@ void sl_inject_get_counts(sl_inject_counts *out)
 #define SL_WAIT_STEP_MS 5
 
 /*
+ * Credentials for ptrace. ptrace on the console only works while the payload
+ * holds the debugger authid and full caps, and swapping those in and out
+ * costs four kernel calls on top of the two reads that remember what to put
+ * back. A remote call is a fixed run of ptrace requests on a stopped target,
+ * so inj_call_fast() keeps one "window" open for its setup requests and one
+ * for its teardown (local modification; upstream swaps the credentials around
+ * every single request). A window is never open while the target runs.
+ */
+typedef struct sl_cred {
+    pid_t    self;
+    uint64_t authid;
+    uint8_t  caps[16];
+} sl_cred;
+
+/* Remember the payload's own authid and caps. */
+static int cred_load(sl_cred *c)
+{
+    c->self = getpid();
+    c->authid = kernel_get_ucred_authid(c->self);
+    if (c->authid == 0) return -1;
+    return kernel_get_ucred_caps(c->self, c->caps);
+}
+
+/* Give the payload the debugger authid and full caps. */
+static int cred_raise(const sl_cred *c)
+{
+    uint8_t full_caps[16];
+    memset(full_caps, 0xff, sizeof(full_caps));
+
+    if (kernel_set_ucred_authid(c->self, SL_PTRACE_AUTHID) != 0) return -1;
+    if (kernel_set_ucred_caps(c->self, full_caps) != 0) {
+        kernel_set_ucred_authid(c->self, c->authid);
+        return -1;
+    }
+    g_count_cred++;
+    return 0;
+}
+
+/* Give the credentials back. Takes a non-const pointer so the caps reach
+ * kernel_set_ucred_caps() exactly as they do in upstream's code. Tries more
+ * than once, because a failure here would leave the payload with debugger
+ * rights. Keeps errno, which carries the result of the last ptrace request,
+ * unless restoring fails. */
+static int cred_restore(sl_cred *c)
+{
+    int err = errno;
+    int ok = 0;
+    for (int attempt = 0; attempt < 3 && !ok; attempt++) {
+        int caps_ok = kernel_set_ucred_caps(c->self, c->caps);
+        int authid_ok = kernel_set_ucred_authid(c->self, c->authid);
+        ok = caps_ok == 0 && authid_ok == 0;
+    }
+    if (ok) errno = err;
+    return ok;
+}
+
+/* One ptrace request while a window is open. */
+static long step_ptrace(int req, pid_t pid, void *addr, int data)
+{
+    g_count_steps++;
+    errno = 0;
+    return syscall(SYS_PTRACE, req, pid, addr, data);
+}
+
+/*
  * ptrace with the payload temporarily given the debugger authid and full caps.
  * Restores authid and caps afterwards and preserves errno.
  */
 static long inj_ptrace(int req, pid_t pid, void *addr, int data)
 {
-    pid_t self = getpid();
-    uint64_t saved_authid = kernel_get_ucred_authid(self);
-    if (saved_authid == 0) return -1;
+    sl_cred cred;
+    if (cred_load(&cred) != 0) return -1;
+    if (cred_raise(&cred) != 0) return -1;
 
-    uint8_t saved_caps[16];
-    if (kernel_get_ucred_caps(self, saved_caps) != 0) return -1;
-
-    uint8_t full_caps[16];
-    memset(full_caps, 0xff, sizeof(full_caps));
-
-    if (kernel_set_ucred_authid(self, SL_PTRACE_AUTHID) != 0) return -1;
-    if (kernel_set_ucred_caps(self, full_caps) != 0) {
-        kernel_set_ucred_authid(self, saved_authid);
-        return -1;
-    }
-
-    g_count_steps++;
-    g_count_cred++;
-
-    errno = 0;
-    long rc = syscall(SYS_PTRACE, req, pid, addr, data);
-    int err = errno;
-
-    int caps_ok = kernel_set_ucred_caps(self, saved_caps);
-    int authid_ok = kernel_set_ucred_authid(self, saved_authid);
-    if (caps_ok == 0 && authid_ok == 0) errno = err;
+    long rc = step_ptrace(req, pid, addr, data);
+    cred_restore(&cred);
     return rc;
 }
 
@@ -341,6 +386,7 @@ void sl_inject_end(sl_inject *ctx)
     ctx->thread_pid = 0;
 }
 
+/* One PT_IO transfer. Only called while a credential window is open. */
 static int io_xfer(int op, pid_t pid, intptr_t addr, void *buf, size_t len)
 {
     struct ptrace_io_desc io = {
@@ -349,7 +395,7 @@ static int io_xfer(int op, pid_t pid, intptr_t addr, void *buf, size_t len)
         .piod_addr = buf,
         .piod_len = len,
     };
-    if (inj_ptrace(PT_IO, pid, &io, 0) != 0) return -1;
+    if (step_ptrace(PT_IO, pid, &io, 0) != 0) return -1;
     return io.piod_len == len ? 0 : -1;
 }
 
@@ -407,6 +453,9 @@ static int64_t now_ms(void)
  * points the target's return address at it, runs fn, and waits for the trap.
  * Afterwards restores the trap byte, return slot, registers, optional FP state
  * and page protection.
+ *
+ * The ptrace requests run inside credential windows (see sl_cred): one for
+ * the setup and one for the teardown.
  */
 int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int save_fp)
 {
@@ -424,54 +473,85 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
     int prot = kernel_get_vmem_protection(pid, region, SL_SCRATCH_REGION);
     if (prot < 0) return SL_CALL_ERROR;
 
-    ctx->stage = "get-regs";
+    sl_cred cred;
+    if (cred_load(&cred) != 0) return SL_CALL_ERROR;
+
     struct reg saved;
-    if (inj_ptrace(PT_GETREGS, tid, &saved, 0) != 0) return SL_CALL_ERROR;
-
     struct fpreg saved_fp;
-    if (save_fp) {
-        ctx->stage = "get-fpregs";
-        if (inj_ptrace(PT_GETFPREGS, tid, &saved_fp, 0) != 0) return SL_CALL_ERROR;
-    }
-
-    intptr_t call_sp = (intptr_t)((saved.r_rsp & ~0xfULL) - SL_CALL_STACK_RESERVE);
-
-    ctx->stage = "read-stack";
-    uint64_t old_word;
-    if (io_xfer(PIOD_READ_D, pid, call_sp, &old_word, sizeof(old_word)) != 0) return SL_CALL_ERROR;
-
-    if (kernel_set_vmem_protection(pid, region, SL_SCRATCH_REGION, prot | PROT_EXEC) != 0)
-        return SL_CALL_ERROR;
-
-    ctx->stage = "write-trap";
-    uint8_t old_trap_byte;
+    uint64_t old_word = 0;
+    uint8_t old_trap_byte = 0;
     uint8_t int3 = 0xcc;
+    uint64_t ret_addr = (uint64_t)trap;
+    intptr_t call_sp = 0;
     int64_t result = SL_CALL_ERROR;
     int ok = 0;
+    /* What has been changed in the target so far and must be put back. */
+    int regs_saved = 0, fp_saved = 0, prot_raised = 0, trap_written = 0, stack_written = 0;
+    /* Whether every setup step so far succeeded. */
+    int setup;
 
-    if (io_xfer(PIOD_READ_D, pid, trap, &old_trap_byte, 1) != 0) goto restore_mem;
-    if (io_xfer(PIOD_WRITE_D, pid, trap, &int3, 1) != 0) goto restore_mem;
+    /* Setup window: the target is stopped. */
+    ctx->stage = "raise-creds";
+    if (cred_raise(&cred) != 0) return SL_CALL_ERROR;
 
-    uint64_t ret_addr = (uint64_t)trap;
-    if (io_xfer(PIOD_WRITE_D, pid, call_sp, &ret_addr, sizeof(ret_addr)) != 0) goto restore_trap;
+    ctx->stage = "get-regs";
+    regs_saved = step_ptrace(PT_GETREGS, tid, &saved, 0) == 0;
+    setup = regs_saved;
 
-    struct reg call = saved;
-    call.r_rip = (int64_t)fn;
-    call.r_rsp = (int64_t)call_sp;
-    call.r_rdi = (int64_t)args[0];
-    call.r_rsi = (int64_t)args[1];
-    call.r_rdx = (int64_t)args[2];
-    call.r_rcx = (int64_t)args[3];
-    call.r_r8  = (int64_t)args[4];
-    call.r_r9  = (int64_t)args[5];
-    call.r_rax = 0;
+    fp_saved = 0;
+    if (regs_saved && save_fp) {
+        ctx->stage = "get-fpregs";
+        fp_saved = step_ptrace(PT_GETFPREGS, tid, &saved_fp, 0) == 0;
+        setup = fp_saved;
+    }
 
-    ctx->stage = "set-regs";
-    if (inj_ptrace(PT_SETREGS, tid, &call, 0) != 0) goto restore_trap;
+    if (setup) {
+        call_sp = (intptr_t)((saved.r_rsp & ~0xfULL) - SL_CALL_STACK_RESERVE);
+        ctx->stage = "read-stack";
+        setup = io_xfer(PIOD_READ_D, pid, call_sp, &old_word, sizeof(old_word)) == 0;
+    }
 
-    ctx->stage = "continue";
-    ctx->running = 1;
-    if (inj_ptrace(PT_CONTINUE, pid, (void *)1, 0) != 0) goto restore_trap;
+    if (setup) {
+        prot_raised = kernel_set_vmem_protection(pid, region, SL_SCRATCH_REGION, prot | PROT_EXEC) == 0;
+        setup = prot_raised;
+    }
+
+    if (setup) {
+        ctx->stage = "write-trap";
+        setup = io_xfer(PIOD_READ_D, pid, trap, &old_trap_byte, 1) == 0;
+    }
+    if (setup) {
+        trap_written = 1;
+        setup = io_xfer(PIOD_WRITE_D, pid, trap, &int3, 1) == 0;
+    }
+    if (setup) {
+        stack_written = 1;
+        setup = io_xfer(PIOD_WRITE_D, pid, call_sp, &ret_addr, sizeof(ret_addr)) == 0;
+    }
+
+    if (setup) {
+        struct reg call = saved;
+        call.r_rip = (int64_t)fn;
+        call.r_rsp = (int64_t)call_sp;
+        call.r_rdi = (int64_t)args[0];
+        call.r_rsi = (int64_t)args[1];
+        call.r_rdx = (int64_t)args[2];
+        call.r_rcx = (int64_t)args[3];
+        call.r_r8  = (int64_t)args[4];
+        call.r_r9  = (int64_t)args[5];
+        call.r_rax = 0;
+
+        ctx->stage = "set-regs";
+        setup = step_ptrace(PT_SETREGS, tid, &call, 0) == 0;
+    }
+    if (setup) {
+        ctx->stage = "continue";
+        setup = step_ptrace(PT_CONTINUE, pid, (void *)1, 0) == 0;
+        ctx->running = setup;
+    }
+
+    /* Close the setup window: the target is now running the call, or never left the stopped state. */
+    cred_restore(&cred);
 
     ctx->stage = "wait-trap";
     int64_t deadline = now_ms() + SL_CALL_TIMEOUT_MS;
@@ -479,7 +559,12 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
     int restarts = 0;
     struct reg cur;
 
-    while (now_ms() < deadline) {
+    /* No window while the target runs: each pass opens one only once it has
+     * stopped, to read the registers and either collect the result or
+     * forward a signal. On the trap the window stays open for the restore
+     * steps below. */
+    int window_open = 0;
+    while (setup && !ok && now_ms() < deadline) {
         int sig = 0;
         int remaining = (int)(deadline - now_ms());
         if (remaining > 250) remaining = 250;
@@ -495,50 +580,71 @@ int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
             continue;
         }
 
+        ctx->stage = "raise-creds";
+        if (cred_raise(&cred) != 0) break;
+        window_open = 1;
         ctx->running = 0;
-        if (inj_ptrace(PT_GETREGS, tid, &cur, 0) != 0) break;
-
-        if (sig == SL_SIGTRAP && cur.r_rip == (int64_t)trap + 1) {
+        int regs_read = step_ptrace(PT_GETREGS, tid, &cur, 0) == 0;
+        if (regs_read && sig == SL_SIGTRAP && cur.r_rip == (int64_t)trap + 1) {
             result = cur.r_rax;
             ok = 1;
             break;
         }
-        if (restarts >= SL_CALL_MAX_RESTARTS) break;
 
         /* Forward every signal except SIGSTOP (17) and SIGCONT (19), which
          * the kernel delivered to interrupt the trampoline rather than to
          * the target. */
-        int pass = (sig == SIGSTOP || sig == SIGCONT) ? 0 : sig;
-        restarts++;
-        ctx->running = 1;
-        if (inj_ptrace(PT_CONTINUE, pid, (void *)1, pass) != 0) break;
+        int resumed = 0;
+        if (regs_read && restarts < SL_CALL_MAX_RESTARTS) {
+            int pass = (sig == SIGSTOP || sig == SIGCONT) ? 0 : sig;
+            restarts++;
+            ctx->stage = "continue";
+            resumed = step_ptrace(PT_CONTINUE, pid, (void *)1, pass) == 0;
+        }
+        ctx->running = resumed;
+        cred_restore(&cred);
+        window_open = 0;
+        if (!resumed) break;
     }
 
-    if (!ok) {
+    /* The call was started but never trapped: force the target to stop. (After
+     * a failed setup step it never left the stopped state.) */
+    if (setup && !ok) {
         ctx->stage = "timeout-stop";
         kill(pid, SIGSTOP);
         int sig = 0;
         if (wait_stop_sig(pid, 2000, &sig) == 0) ctx->running = 0;
     }
 
-restore_trap:
-    ctx->stage = "restore-trap";
-    io_xfer(PIOD_WRITE_D, pid, trap, &old_trap_byte, 1);
-
-restore_mem:
-    ctx->stage = "restore-stack";
-    io_xfer(PIOD_WRITE_D, pid, call_sp, &old_word, sizeof(old_word));
-
-    ctx->stage = "restore-regs";
-    int regs_ok = inj_ptrace(PT_SETREGS, tid, &saved, 0) == 0;
+    /* Restore window: the target is stopped. After a successful call the
+     * window opened to read the result is still open. */
+    int window_ok = window_open;
+    if (!window_ok) {
+        ctx->stage = "raise-creds";
+        window_ok = cred_raise(&cred) == 0;
+    }
+    int regs_ok = 1;
     int fp_ok = 1;
-    if (save_fp) fp_ok = inj_ptrace(PT_SETFPREGS, tid, &saved_fp, 0) == 0;
+
+    if (window_ok) {
+        ctx->stage = "restore-trap";
+        if (trap_written) io_xfer(PIOD_WRITE_D, pid, trap, &old_trap_byte, 1);
+
+        ctx->stage = "restore-stack";
+        if (stack_written) io_xfer(PIOD_WRITE_D, pid, call_sp, &old_word, sizeof(old_word));
+
+        ctx->stage = "restore-regs";
+        if (regs_saved) regs_ok = step_ptrace(PT_SETREGS, tid, &saved, 0) == 0;
+        if (fp_saved) fp_ok = step_ptrace(PT_SETFPREGS, tid, &saved_fp, 0) == 0;
+        window_ok = cred_restore(&cred);
+    }
 
     ctx->stage = "restore-protection";
-    int prot_ok = kernel_set_vmem_protection(pid, region, SL_SCRATCH_REGION, prot) == 0;
+    int prot_ok = !prot_raised ||
+                  kernel_set_vmem_protection(pid, region, SL_SCRATCH_REGION, prot) == 0;
 
     ctx->stage = "complete";
-    if (!regs_ok || !fp_ok || !prot_ok) return SL_CALL_ERROR;
+    if (!window_ok || !regs_ok || !fp_ok || !prot_ok) return SL_CALL_ERROR;
     return ok ? result : SL_CALL_ERROR;
 }
 
