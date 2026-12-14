@@ -1,5 +1,6 @@
 #include "cpu_load.h"
 
+#include <stddef.h>
 #include <sys/resource.h>
 #include <sys/time.h>
 

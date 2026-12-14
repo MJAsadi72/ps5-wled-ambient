@@ -8,11 +8,12 @@ DEPS := deps/host
 OUT  := build-host
 CC   ?= cc
 
-COMMON := -O2 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Isrc -Ithird_party/glint
+COMMON := -O2 -g -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -Isrc -Ithird_party/glint \
+          -I$(DEPS)/include
 
 CORE := src/config.c src/runtime.c src/service.c src/log.c src/stop.c src/hfr.c src/ddp.c src/led_layout.c \
         src/layout_test.c src/color.c src/sampler.c src/webui.c src/capture_common.c \
-        src/capture_test.c
+        src/capture_test.c src/cpu_load.c
 
 FAKE_CONSOLE := $(OUT)/wled-ambient-fakeconsole
 
