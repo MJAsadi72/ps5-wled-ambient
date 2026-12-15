@@ -44,3 +44,36 @@
   1080p), the field that selects the picture size in the request records of
   PBS-Payload and ps5-web-stream. Every profile asked for the 1080p class
   before, so the encoder delivered 1080p pictures for a 720p setting.
+- `log.txt` shows what drives the CPU: the `capture:` lines give the average
+  and largest key picture (`key pictures … KB avg, … KB max`) and the decode
+  time over the last 10 s, a line names the sizes when the encoder delivers
+  pictures of another size than the one asked for, and a `cpu:` line every
+  10 s splits the payload's processor time between its threads and the steps
+  of the capture thread, with the part spent in the kernel for each thread.
+- Lower CPU load in the capture thread: a remote call into the encoder
+  process makes fewer system calls, which was nearly all of that thread's
+  time. The protection of the borrowed page and the payload's own
+  credentials are read from the kernel once, not for every call; a call that
+  returns at once (the key picture request, an audio read) opens one
+  credential window instead of two; and the picture is copied out inside the
+  `ReadVideo` call instead of through a window of its own. In the host test
+  of the injector, a video frame (key picture request, picture with its
+  copy, one audio read) now changes the credentials 16 times and the page
+  protection 6 times, and reads neither from the kernel again. While the
+  target runs a call that is expected to return at once, the payload's
+  credentials stay raised for at most 50 ms; a call that takes longer is
+  handled like any other.
+- The encoder's audio is read once after a frame instead of until its queue
+  is empty, which cost a second remote call for almost every frame. The
+  queue is still read until it is empty when it may have fallen behind.
+- `capture:` lines in `log.txt` add `calls cost …% of a core`: the processor
+  time of the remote calls, split into credentials, protection, ptrace
+  requests and waiting, counted on one call in sixteen. The `cpu:` line
+  counts the copy of the picture as part of `ReadVideo`.
+- New host test for the injector (`tests/test_inject.c`, run by
+  `make -f Makefile.host check`): the injector, which only runs on the
+  console, is run against a model of the target process and of the kernel
+  calls it makes. It checks that after every kind of call, also a failed or
+  interrupted one, the target's registers and memory, the payload's
+  credentials and the protection of the borrowed page are as they were, and
+  how many kernel calls each kind of call makes.

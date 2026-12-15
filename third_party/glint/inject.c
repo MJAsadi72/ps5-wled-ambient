@@ -2,6 +2,8 @@
 
 #ifdef SL_PS5
 
+#include "glint.h"        /* sl_cpu_thread_ns(), local addition */
+
 #include <errno.h>
 #include <signal.h>
 #include <stdlib.h>
@@ -22,12 +24,37 @@
  * thread updates them; another thread reads them for the periodic log. */
 static _Atomic uint64_t g_count_calls, g_count_steps, g_count_cred, g_count_polls;
 
+/* Local addition: CPU time of the parts of the sampled calls (one call in
+ * SL_INJECT_TIMING_EVERY), by kind of work. Each kernel helper is built
+ * from several system calls, so what a remote call costs is mostly decided
+ * here. Reading the thread's CPU time is a system call too, which is why
+ * only some calls are timed. While a call is timed, the time since the
+ * previous mark belongs to `g_timing_bucket`. */
+static _Atomic uint64_t g_cpu_cred, g_cpu_prot, g_cpu_ptrace, g_cpu_wait, g_cpu_other;
+static int g_timing;
+static uint64_t g_timing_at;
+static _Atomic uint64_t *g_timing_bucket;
+
+static void timing_mark(_Atomic uint64_t *bucket)
+{
+    if (!g_timing) return;
+    uint64_t now = sl_cpu_thread_ns();
+    *g_timing_bucket += now - g_timing_at;
+    g_timing_at = now;
+    g_timing_bucket = bucket;
+}
+
 void sl_inject_get_counts(sl_inject_counts *out)
 {
     out->calls = g_count_calls;
     out->ptrace_steps = g_count_steps;
     out->cred_changes = g_count_cred;
     out->polls = g_count_polls;
+    out->cpu_cred_ns = g_cpu_cred;
+    out->cpu_prot_ns = g_cpu_prot;
+    out->cpu_ptrace_ns = g_cpu_ptrace;
+    out->cpu_wait_ns = g_cpu_wait;
+    out->cpu_other_ns = g_cpu_other;
 }
 
 /*
@@ -57,11 +84,12 @@ void sl_inject_get_counts(sl_inject_counts *out)
 /*
  * Credentials for ptrace. ptrace on the console only works while the payload
  * holds the debugger authid and full caps, and swapping those in and out
- * costs four kernel calls on top of the two reads that remember what to put
- * back. A remote call is a fixed run of ptrace requests on a stopped target,
- * so inj_call_fast() keeps one "window" open for its setup requests and one
- * for its teardown (local modification; upstream swaps the credentials around
- * every single request). A window is never open while the target runs.
+ * costs four kernel calls. A remote call is a fixed run of ptrace requests on
+ * a stopped target, so inj_call_fast() keeps one "window" open for its setup
+ * requests and one for its teardown (local modification; upstream swaps the
+ * credentials around every single request). A window is never open while the
+ * target runs for long: only across a call that is expected to return at
+ * once, and for at most SL_FAST_WINDOW_MS (see inj_call_wait).
  */
 typedef struct sl_cred {
     pid_t    self;
@@ -69,13 +97,29 @@ typedef struct sl_cred {
     uint8_t  caps[16];
 } sl_cred;
 
-/* Remember the payload's own authid and caps. */
+/* The payload's own authid and caps. They are read from the kernel once:
+ * nothing changes them while the payload runs, except cred_raise() and
+ * cred_restore() below, which put them back (local modification; upstream
+ * reads them for every request). They are only ever read while no window is
+ * open, so the debugger credentials cannot be taken for the payload's own;
+ * should that happen all the same, the request fails. */
+static sl_cred g_own_cred;
+static int g_own_cred_known;
+
 static int cred_load(sl_cred *c)
 {
-    c->self = getpid();
-    c->authid = kernel_get_ucred_authid(c->self);
-    if (c->authid == 0) return -1;
-    return kernel_get_ucred_caps(c->self, c->caps);
+    if (!g_own_cred_known) {
+        timing_mark(&g_cpu_cred);
+        sl_cred own;
+        own.self = getpid();
+        own.authid = kernel_get_ucred_authid(own.self);
+        if (own.authid == 0 || own.authid == SL_PTRACE_AUTHID) return -1;
+        if (kernel_get_ucred_caps(own.self, own.caps) != 0) return -1;
+        g_own_cred = own;
+        g_own_cred_known = 1;
+    }
+    *c = g_own_cred;
+    return 0;
 }
 
 /* Give the payload the debugger authid and full caps. */
@@ -84,6 +128,7 @@ static int cred_raise(const sl_cred *c)
     uint8_t full_caps[16];
     memset(full_caps, 0xff, sizeof(full_caps));
 
+    timing_mark(&g_cpu_cred);
     if (kernel_set_ucred_authid(c->self, SL_PTRACE_AUTHID) != 0) return -1;
     if (kernel_set_ucred_caps(c->self, full_caps) != 0) {
         kernel_set_ucred_authid(c->self, c->authid);
@@ -100,6 +145,7 @@ static int cred_raise(const sl_cred *c)
  * unless restoring fails. */
 static int cred_restore(sl_cred *c)
 {
+    timing_mark(&g_cpu_cred);
     int err = errno;
     int ok = 0;
     for (int attempt = 0; attempt < 3 && !ok; attempt++) {
@@ -114,6 +160,7 @@ static int cred_restore(sl_cred *c)
 /* One ptrace request while a window is open. */
 static long step_ptrace(int req, pid_t pid, void *addr, int data)
 {
+    timing_mark(&g_cpu_ptrace);
     g_count_steps++;
     errno = 0;
     return syscall(SYS_PTRACE, req, pid, addr, data);
@@ -395,6 +442,7 @@ static int io_xfer(int op, pid_t pid, intptr_t addr, void *buf, size_t len)
         .piod_addr = buf,
         .piod_len = len,
     };
+    timing_mark(&g_cpu_ptrace);
     if (step_ptrace(PT_IO, pid, &io, 0) != 0) return -1;
     return io.piod_len == len ? 0 : -1;
 }
@@ -409,6 +457,7 @@ static int io_xfer(int op, pid_t pid, intptr_t addr, void *buf, size_t len)
  */
 static int wait_stop_sig(pid_t pid, int timeout_ms, int *sig, int delay_ms)
 {
+    timing_mark(&g_cpu_wait);
     /* Poll finely at first: most calls (ReadAudio, or ReadVideo with a frame
      * ready) finish within microseconds, and a flat 5 ms sleep added up to
      * 5 ms to each of the several calls made per video frame. Calls that
@@ -454,6 +503,10 @@ static int64_t now_ms(void)
 #define SL_SCRATCH_REGION 0x4000
 #define SL_CALL_STACK_RESERVE 0x208
 
+/* How long, in milliseconds, the window of a call that is not expected to
+ * block may stay open while the target runs it (local addition). */
+#define SL_FAST_WINDOW_MS 50
+
 /*
  * Remote call. Writes an int3 at scratch+0xf00,
  * points the target's return address at it, runs fn, and waits for the trap.
@@ -465,26 +518,62 @@ static int64_t now_ms(void)
  *
  * expect_ms > 0 tells the injector that the call takes about that long
  * (ReadVideo waiting for the next frame): the first poll for its result
- * is delayed by that much. inj_call_fast() passes 0, which polls at once.
+ * is delayed by that much.
+ *
+ * Local modifications. The protection of the scratch window and the payload's
+ * own credentials are read from the kernel once, not for every call: neither
+ * changes, as each call puts the protection back. When ctx asks for it
+ * (copy_src etc.), memory is copied out of the target in the window of the
+ * teardown, which saves a window of its own. A call that is not expected to
+ * block (may_block is 0) keeps the window of its setup open until it has
+ * trapped, which saves closing it and opening it again; if the call takes
+ * longer than SL_FAST_WINDOW_MS, the window is closed as for any other.
  */
-int64_t inj_call_wait(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int save_fp, int expect_ms)
+static int64_t call_remote(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int save_fp,
+                           int expect_ms, int may_block)
 {
     if (!ctx || ctx->quarantined || !fn) return SL_CALL_ERROR;
     g_count_calls++;
 
+    /* What to copy out after this call: the request is for one call. */
+    intptr_t copy_src = ctx->copy_src;
+    void *copy_dst = ctx->copy_dst;
+    size_t copy_cap = ctx->copy_cap;
+    ctx->copy_src = 0;
+    ctx->copy_dst = NULL;
+    ctx->copy_cap = 0;
+    ctx->copy_len = 0;
+
+    /* The CPU time of this call's parts is counted on one call in
+     * SL_INJECT_TIMING_EVERY. */
+    int timing = (g_count_calls % SL_INJECT_TIMING_EVERY) == 1;
+    int64_t result = SL_CALL_ERROR;
+    if (timing) {
+        g_timing = 1;
+        g_timing_at = sl_cpu_thread_ns();
+        g_timing_bucket = &g_cpu_other;
+    }
+
     ctx->stage = "ensure-stopped";
-    if (sl_inject_ensure_stopped(ctx) != 0) return SL_CALL_ERROR;
+    if (sl_inject_ensure_stopped(ctx) != 0) goto done;
 
     pid_t pid = ctx->target_pid;
     pid_t tid = tracee(ctx);
     intptr_t trap = ctx->scratch + SL_SCRATCH_TRAP_OFF;
     intptr_t region = trap & ~(intptr_t)(SL_SCRATCH_REGION - 1);
 
-    int prot = kernel_get_vmem_protection(pid, region, SL_SCRATCH_REGION);
-    if (prot < 0) return SL_CALL_ERROR;
+    /* The protection of the scratch window: read when the payload first
+     * calls the target through it, and put back after every such call. */
+    if (!ctx->prot_known) {
+        timing_mark(&g_cpu_prot);
+        ctx->prot = kernel_get_vmem_protection(pid, region, SL_SCRATCH_REGION);
+        if (ctx->prot < 0) goto done;
+        ctx->prot_known = 1;
+    }
+    int prot = ctx->prot;
 
     sl_cred cred;
-    if (cred_load(&cred) != 0) return SL_CALL_ERROR;
+    if (cred_load(&cred) != 0) goto done;
 
     struct reg saved;
     struct fpreg saved_fp;
@@ -493,7 +582,6 @@ int64_t inj_call_wait(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
     uint8_t int3 = 0xcc;
     uint64_t ret_addr = (uint64_t)trap;
     intptr_t call_sp = 0;
-    int64_t result = SL_CALL_ERROR;
     int ok = 0;
     /* What has been changed in the target so far and must be put back. */
     int regs_saved = 0, fp_saved = 0, prot_raised = 0, trap_written = 0, stack_written = 0;
@@ -502,7 +590,7 @@ int64_t inj_call_wait(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
 
     /* Setup window: the target is stopped. */
     ctx->stage = "raise-creds";
-    if (cred_raise(&cred) != 0) return SL_CALL_ERROR;
+    if (cred_raise(&cred) != 0) goto done;
 
     ctx->stage = "get-regs";
     regs_saved = step_ptrace(PT_GETREGS, tid, &saved, 0) == 0;
@@ -522,6 +610,7 @@ int64_t inj_call_wait(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
     }
 
     if (setup) {
+        timing_mark(&g_cpu_prot);
         prot_raised = kernel_set_vmem_protection(pid, region, SL_SCRATCH_REGION, prot | PROT_EXEC) == 0;
         setup = prot_raised;
     }
@@ -560,8 +649,12 @@ int64_t inj_call_wait(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
         ctx->running = setup;
     }
 
-    /* Close the setup window: the target is now running the call, or never left the stopped state. */
-    cred_restore(&cred);
+    /* Close the setup window: the target is now running the call, or never left the stopped state.
+     * Except for a call that is not expected to block: its window stays open
+     * until the call has trapped (see above). */
+    int fast = setup && !may_block;
+    int window_open = fast;
+    if (!fast) cred_restore(&cred);
 
     ctx->stage = "wait-trap";
     int64_t deadline = now_ms() + SL_CALL_TIMEOUT_MS;
@@ -575,17 +668,26 @@ int64_t inj_call_wait(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
      * stopped, to read the registers and either collect the result or
      * forward a signal. On the trap the window stays open for the restore
      * steps below. */
-    int window_open = 0;
     while (setup && !ok && now_ms() < deadline) {
         int sig = 0;
         int remaining = (int)(deadline - now_ms());
         if (remaining > 250) remaining = 250;
+        if (fast && remaining > SL_FAST_WINDOW_MS) remaining = SL_FAST_WINDOW_MS;
 
         int w = wait_stop_sig(pid, remaining, &sig, first_wait_ms);
         first_wait_ms = 0;
         if (w < 0) break;
         if (w > 0) {
+            /* A call that was not expected to block is still running: close
+             * its window now, as for any other. */
+            if (fast) {
+                cred_restore(&cred);
+                fast = 0;
+                window_open = 0;
+                continue;
+            }
             if (!kicked) {
+                timing_mark(&g_cpu_wait);
                 kill(pid, SIGCONT);
                 kicked = 1;
                 ctx->stall_count++;
@@ -593,9 +695,11 @@ int64_t inj_call_wait(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
             continue;
         }
 
-        ctx->stage = "raise-creds";
-        if (cred_raise(&cred) != 0) break;
-        window_open = 1;
+        if (!window_open) {
+            ctx->stage = "raise-creds";
+            if (cred_raise(&cred) != 0) break;
+            window_open = 1;
+        }
         ctx->running = 0;
         int regs_read = step_ptrace(PT_GETREGS, tid, &cur, 0) == 0;
         if (regs_read && sig == SL_SIGTRAP && cur.r_rip == (int64_t)trap + 1) {
@@ -615,8 +719,10 @@ int64_t inj_call_wait(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
             resumed = step_ptrace(PT_CONTINUE, pid, (void *)1, pass) == 0;
         }
         ctx->running = resumed;
-        cred_restore(&cred);
-        window_open = 0;
+        if (!fast) {
+            cred_restore(&cred);
+            window_open = 0;
+        }
         if (!resumed) break;
     }
 
@@ -624,6 +730,7 @@ int64_t inj_call_wait(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
      * a failed setup step it never left the stopped state.) */
     if (setup && !ok) {
         ctx->stage = "timeout-stop";
+        timing_mark(&g_cpu_wait);
         kill(pid, SIGSTOP);
         int sig = 0;
         if (wait_stop_sig(pid, 2000, &sig, 0) == 0) ctx->running = 0;
@@ -640,6 +747,15 @@ int64_t inj_call_wait(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
     int fp_ok = 1;
 
     if (window_ok) {
+        /* Copy out what the call produced, while the window is open. A copy
+         * that fails makes the call fail, as the target is not at fault. */
+        if (ok && copy_src && result > 0 && (uint64_t)result <= copy_cap) {
+            ctx->stage = "copy-out";
+            size_t len = (size_t)result;
+            if (io_xfer(PIOD_READ_D, pid, copy_src, copy_dst, len) == 0) ctx->copy_len = len;
+            else result = SL_CALL_ERROR;
+        }
+
         ctx->stage = "restore-trap";
         if (trap_written) io_xfer(PIOD_WRITE_D, pid, trap, &old_trap_byte, 1);
 
@@ -653,17 +769,30 @@ int64_t inj_call_wait(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int s
     }
 
     ctx->stage = "restore-protection";
+    timing_mark(&g_cpu_prot);
     int prot_ok = !prot_raised ||
                   kernel_set_vmem_protection(pid, region, SL_SCRATCH_REGION, prot) == 0;
 
     ctx->stage = "complete";
-    if (!window_ok || !regs_ok || !fp_ok || !prot_ok) return SL_CALL_ERROR;
-    return ok ? result : SL_CALL_ERROR;
+    if (!window_ok || !regs_ok || !fp_ok || !prot_ok) result = SL_CALL_ERROR;
+    else if (!ok) result = SL_CALL_ERROR;
+
+done:
+    if (timing) {
+        timing_mark(&g_cpu_other);
+        g_timing = 0;
+    }
+    return result;
+}
+
+int64_t inj_call_wait(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int save_fp, int expect_ms)
+{
+    return call_remote(ctx, fn, args, save_fp, expect_ms, 1);
 }
 
 int64_t inj_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int save_fp)
 {
-    return inj_call_wait(ctx, fn, args, save_fp, 0);
+    return call_remote(ctx, fn, args, save_fp, 0, 0);
 }
 
 int64_t sl_inject_call_fast(sl_inject *ctx, intptr_t fn, const uint64_t args[6])

@@ -17,7 +17,7 @@ CORE := src/config.c src/runtime.c src/service.c src/log.c src/stop.c src/hfr.c 
 
 FAKE_CONSOLE := $(OUT)/wled-ambient-fakeconsole
 
-all: $(OUT)/wled-ambient $(OUT)/test_led_layout $(OUT)/test_cpu_load $(FAKE_CONSOLE)
+all: $(OUT)/wled-ambient $(OUT)/test_led_layout $(OUT)/test_cpu_load $(OUT)/test_inject $(FAKE_CONSOLE)
 
 deps: $(DEPS)/lib/libavcodec.a
 
@@ -38,6 +38,17 @@ $(OUT)/test_cpu_load: tests/test_cpu_load.c src/cpu_load.c src/cpu_load.h src/lo
 	@mkdir -p $(OUT)
 	$(CC) $(COMMON) -o $@ tests/test_cpu_load.c
 
+# The ptrace injector, which only the console build uses, against a model of
+# the target and of the kernel calls it makes (tests/fake_ps5 stands in for
+# the console's headers).
+FAKE_PS5 := tests/fake_ps5/ps5/kernel.h tests/fake_ps5/x86/reg.h \
+            tests/fake_ps5/sys/ptrace.h tests/fake_ps5/sys/sysctl.h
+
+$(OUT)/test_inject: tests/test_inject.c third_party/glint/inject.c third_party/glint/inject.h \
+                     third_party/glint/glint.h $(FAKE_PS5)
+	@mkdir -p $(OUT)
+	$(CC) $(COMMON) -DSL_PS5 -DSL_AMBIENT=1 -Itests/fake_ps5 -o $@ tests/test_inject.c
+
 # Console capture path on Linux (fake encoder). Run with WA_FAKE_H264=path/to/file.h264
 $(FAKE_CONSOLE): src/main.c $(CORE) src/capture_glint.c src/capture_file.c src/h264dec.c \
                   tests/fake_glint_backend.c
@@ -46,9 +57,10 @@ $(FAKE_CONSOLE): src/main.c $(CORE) src/capture_glint.c src/capture_file.c src/h
 	    src/main.c $(CORE) src/capture_glint.c src/capture_file.c src/h264dec.c \
 	    tests/fake_glint_backend.c -L$(DEPS)/lib -lavcodec -lavutil -lpthread -lm
 
-check: $(OUT)/test_led_layout $(OUT)/test_cpu_load
+check: $(OUT)/test_led_layout $(OUT)/test_cpu_load $(OUT)/test_inject
 	$(OUT)/test_led_layout
 	$(OUT)/test_cpu_load
+	$(OUT)/test_inject
 
 clean:
 	rm -rf $(OUT)

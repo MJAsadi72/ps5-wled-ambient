@@ -324,6 +324,8 @@ int main(int argc, char **argv)
     snprintf(logpath, sizeof(logpath), "%s/log.txt", WA_DATA_DIR);
     wa_log_open(logpath);
 #endif
+    /* The main thread's CPU time goes into the periodic breakdown in the log. */
+    wa_cpu_thread_attach(WA_CPU_THREAD_MAIN);
 
     const wa_capture *cap = NULL;
 #ifdef WA_HAVE_GLINT

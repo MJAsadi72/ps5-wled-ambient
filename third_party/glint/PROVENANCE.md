@@ -38,9 +38,15 @@ files:
   for 1080p, 5 for 1440p), the field PBS-Payload and ps5-web-stream use to
   select the picture size. Glint's request has the fixed value 4 there, which
   asks for 1080p. It also counts frames, audio
-  drains and `ReadVideo` wait times for `sl_capture_get_counts()`, drains the
-  audio every `sl_opts.audio_drain` video frames instead of after each one, and
-  with `SL_AMBIENT` defined no longer copies the PCM out of the target process.
+  drains and `ReadVideo` wait times for `sl_capture_get_counts()`, and drains
+  the audio every `sl_opts.audio_drain` video frames instead of after each
+  one. A due drain reads one block of the encoder's audio; it reads the queue
+  until it is empty only when the queue may have fallen behind (after a drain
+  was skipped, when a drain is due after several frames, or when more time has
+  passed since the count started than the blocks read account for), as
+  decided by `sl_audio_drain_begin()` and `sl_audio_drain_end()` in `glint.h`.
+  With `SL_AMBIENT` defined it no longer copies the PCM out of the target
+  process.
 - `inject.c`: with `SL_AMBIENT` defined, `wait_stop_sig()` polls at a coarser
   interval once a call blocks, which saves CPU while waiting on `ReadVideo`.
   `inj_call_fast()` raises the payload's ptrace credentials once for its setup
@@ -48,8 +54,28 @@ files:
   and retries a failed credential restore. `inj_call_wait()` is the same call
   with an expected duration: the first poll for the result is delayed by that
   much. `sl_inject_get_counts()` reports the ptrace requests, credential
-  changes and polls made.
+  changes and polls made, and the CPU time of the parts of the sampled calls.
+- `inject.c` reads what does not change once, not for every call (local
+  modification): the protection of the scratch window when the payload first
+  calls the target through it, and the payload's own authid and caps. Every call still puts the protection and the credentials
+  back. A call whose credentials could not be given back makes the next call
+  refuse if it has not read the payload's own credentials yet, rather than
+  take the debugger's for them.
 - `capture_ps5.c` passes that expected duration for `ReadVideo`: how long the
   previous calls took, less a margin.
+- `capture_ps5.c` registers the capture thread at start and adds the CPU
+  time of each step of its loop (key picture request, `ReadVideo` with the
+  copy of the picture, publishing it, draining audio) through
+  `sl_cpu_thread_attach()`, `sl_cpu_thread_ns()` and `sl_cpu_stage_add()`,
+  for the payload's periodic CPU breakdown.
 - `inject.h`, `glint.h`: declare the counter function and `inj_call_wait()`,
-  and `glint.h` adds `audio_drain` to `sl_options`.
+  `glint.h` adds `audio_drain` to `sl_options`, `sl_audio_drain` and its two
+  functions, and the CPU time of the remote calls' parts to
+  `sl_capture_counts`, and declares the three CPU time functions next to the
+  `SL_CPU_CAP_*` steps.
+- `tests/test_inject.c` (outside this folder) runs `inject.c` on the host
+  against a model of the target process and of the kernel calls it makes
+  (`tests/fake_ps5/` stands in for the console's headers), and checks that
+  every kind of call, also a failed one, leaves the target's registers and
+  memory, the payload's credentials and the window's protection as they were.
+  `make -f Makefile.host check` runs it.

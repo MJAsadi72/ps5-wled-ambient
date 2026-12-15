@@ -23,6 +23,17 @@ typedef struct sl_inject {
     int      last_errno;     /* errno from the last failed operation */
     uint64_t last_rip;       /* target RIP at attach, for diagnostics */
     int      last_prot;      /* protection read for the scratch page, for diagnostics */
+    /* Local additions, see inj_call_wait(). */
+    int      prot;           /* protection of the scratch window when the payload attached */
+    int      prot_known;     /* `prot` has been read */
+    /* Memory to copy out of the target after the next call, while the
+     * call's last credential window is still open: from copy_src to
+     * copy_dst, if the call returns more than 0 and at most copy_cap bytes.
+     * The request is for one call; copy_len is how much was copied. */
+    intptr_t copy_src;
+    void    *copy_dst;
+    size_t   copy_cap;
+    size_t   copy_len;
 } sl_inject;
 
 /* Returned by the remote-call functions on failure (0x8000000000000000). */
@@ -73,6 +84,14 @@ typedef struct sl_inject_counts {
     uint64_t ptrace_steps; /* ptrace requests issued */
     uint64_t cred_changes; /* times the payload's credentials were raised for ptrace and restored */
     uint64_t polls;        /* waitpid() polls spent waiting for a remote call to trap */
+    /* CPU time of the parts of the sampled calls, one call in 16: changing
+     * the payload's credentials, changing the protection of the scratch
+     * window, ptrace requests, waiting for the target, and the rest. */
+    uint64_t cpu_cred_ns;
+    uint64_t cpu_prot_ns;
+    uint64_t cpu_ptrace_ns;
+    uint64_t cpu_wait_ns;
+    uint64_t cpu_other_ns;
 } sl_inject_counts;
 
 void sl_inject_get_counts(sl_inject_counts *out);

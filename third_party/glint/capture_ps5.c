@@ -83,6 +83,11 @@ void sl_capture_get_counts(sl_capture_counts *out)
     out->audio_bytes = g_count_audio_bytes;
     out->call_ms_sum = g_count_rv_ms_sum;
     out->call_ms_max = g_count_rv_ms_max;
+    out->cpu_cred_ns = inj.cpu_cred_ns;
+    out->cpu_prot_ns = inj.cpu_prot_ns;
+    out->cpu_ptrace_ns = inj.cpu_ptrace_ns;
+    out->cpu_wait_ns = inj.cpu_wait_ns;
+    out->cpu_other_ns = inj.cpu_other_ns;
     g_count_rv_ms_max = 0;
 }
 
@@ -864,6 +869,9 @@ attempt_failed:
     uint8_t *pcm = malloc(0x10000);
     const int copy_pcm = 1;
 #endif
+    /* How the audio queue is read: one call per frame unless it fell behind
+     * (sl_audio_drain_begin). */
+    sl_audio_drain audio_drain = { 0, 0, 0 };
     sl_audio_configure("pcm_f32le", 2, 48000);
     while (g.running) {
         /* A profile or restart request ends this session; the reopen loop services it. */
@@ -878,10 +886,13 @@ attempt_failed:
             break;
         }
 
+        /* CPU time of each step, for the payload's periodic line. */
+        uint64_t cpu_at = sl_cpu_thread_ns();
         if (request_key && sl_take_keyframe_request()) {
             uint64_t k[6] = { session };
             sl_inject_call_fast(&ctx, request_key, k);
         }
+        sl_cpu_stage_add(SL_CPU_CAP_KEY, sl_cpu_thread_ns() - cpu_at);
 
         /* The bitrate is set once, before Start. Changing it on a running
          * session (SetVideoBitrate returns ok) makes every ReadVideo after it
@@ -895,22 +906,34 @@ attempt_failed:
         int rv_expect_ms = (int)(rv_avg_x8 / 8) - 4;
         if (rv_expect_ms < 0) rv_expect_ms = 0;
         if (rv_expect_ms > 12) rv_expect_ms = 12;
+        /* The injector copies the picture out in the window it opens to read
+         * the result of the call, which saves a window of its own (see
+         * inj_call_wait). 0x100000 is the size of the encoder's buffer. */
+        ctx.copy_src = frame_buf;
+        ctx.copy_dst = frame;
+        ctx.copy_cap = 0x100000;
+        cpu_at = sl_cpu_thread_ns();
         int64_t size = inj_call_wait(&ctx, read_video, rv_args, 0, rv_expect_ms);
         uint32_t rv_ms = (uint32_t)(sl_now_ms() - rv_t0);
         rv_avg_x8 -= rv_avg_x8 / 8;
         rv_avg_x8 += rv_ms;
         g_count_rv_ms_sum += rv_ms;
         if (rv_ms > g_count_rv_ms_max) g_count_rv_ms_max = rv_ms;
+        sl_cpu_stage_add(SL_CPU_CAP_READ, sl_cpu_thread_ns() - cpu_at);
 #ifdef SL_FORCE_STALL
         size = SL_CALL_ERROR;  /* test build only: force the stall path */
 #endif
-        if (size == SL_CALL_ERROR || size < 5 || size >= 0x200000 ||
-            sl_inject_read_at(&ctx, frame_buf, frame, (size_t)size) != 0) {
+        /* The picture came out with the call, or the call failed. */
+        int frame_bad = size == SL_CALL_ERROR || size < 5 || size >= 0x200000 ||
+                        ctx.copy_len != (uint64_t)size;
+        if (frame_bad) {
             if (++failures >= 20) {
                 cap_log("capture stalled: last ReadVideo=%s; reopening session\n",
                         size == SL_CALL_ERROR ? "timeout" : "bad");
                 break;
             }
+            /* Blocks keep arriving while the queue is not read (see below). */
+            audio_drain.skipped = 1;
             sl_sleep_ms(1);
             continue;
         }
@@ -955,22 +978,38 @@ attempt_failed:
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
         uint32_t pts = (uint32_t)((uint64_t)now.tv_sec * 90000 + (uint64_t)now.tv_nsec / 11111);
+        cpu_at = sl_cpu_thread_ns();
         sl_h264_publish(frame, (size_t)size, pts);
+        sl_cpu_stage_add(SL_CPU_CAP_PUBLISH, sl_cpu_thread_ns() - cpu_at);
 
         /* Drain audio after every sl_opts.audio_drain video frames (1: after
-         * each one, 0: never): ReadAudio(handle, buf, 0x10000, meta, 1, 0). */
+         * each one, 0: never): ReadAudio(handle, buf, 0x10000, meta, 1, 0).
+         * One call after a frame, unless the queue may have fallen behind
+         * (sl_audio_drain_begin). */
         int due = sl_opts.audio_drain > 0 && frames % (unsigned)sl_opts.audio_drain == 0;
+        int64_t now_ms = (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+        int read_all = due && sl_audio_drain_begin(&audio_drain, sl_opts.audio_drain, now_ms);
+        int emptied = 0;
+        cpu_at = sl_cpu_thread_ns();
         for (int k = 0; due && read_audio && (pcm || !copy_pcm) && k < 8; k++) {
             uint64_t ra_args[6] = { audio_handle, (uint64_t)buf, 0x10000, (uint64_t)(ctx.scratch + 0x500), 1, 0 };
             int64_t n = sl_inject_call_fast(&ctx, read_audio, ra_args);
-            if (n == SL_CALL_ERROR || n <= 0 || n > 0x10000) break;
+            if (n == SL_CALL_ERROR || n <= 0 || n > 0x10000) {
+                /* Nothing waits in the queue, unless the call itself failed. */
+                emptied = n != SL_CALL_ERROR;
+                break;
+            }
             if (copy_pcm) {
                 if (sl_inject_read_at(&ctx, (intptr_t)buf, pcm, (size_t)n) != 0) break;
                 sl_audio_publish(pcm, (size_t)n, pts);
             }
             g_count_audio++;
             g_count_audio_bytes += (uint64_t)n;
+            sl_audio_drain_read(&audio_drain);
+            if (!read_all) break;
         }
+        sl_cpu_stage_add(SL_CPU_CAP_AUDIO, sl_cpu_thread_ns() - cpu_at);
+        if (due) sl_audio_drain_end(&audio_drain, read_all, emptied, now_ms);
         if (frames++ < 3) cap_log("live frame %u size=%lld nal=0x%02x\n", frames, (long long)size, frame[4] & 0x1f);
     }
 
@@ -1049,6 +1088,7 @@ static volatile int g_capture_quit;
 static void *capture_main(void *arg)
 {
     (void)arg;
+    sl_cpu_thread_attach();
     mkdir("/data/glint", 0777);
     /* Keep the previous run's log: when Glint is started again after a
      * problem, that log is the one that explains it. */

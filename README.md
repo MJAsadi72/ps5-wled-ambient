@@ -73,16 +73,20 @@ Live reload: change `config_reload_check_seconds` (default 5).
 
 ### Lower CPU load
 
+Decode time follows the size of a key picture: bright, detailed scenes make large ones, so the `cpu` at the end of the `status:` lines in `log.txt` rises with them. The `capture:` lines show why: `key pictures … KB avg, … KB max` is what the encoder delivers and `ms last 10 s` is what each one cost.
+
+A third line every 10 s, `cpu: … of a core: capture … | decoder … | main … | webui … | rest …`, splits the payload's processor time between its threads, again as a percentage of one core. The capture thread is split into its steps (`ReadVideo` together with the copy of the picture, `audio`, `key request`, `publish`) and the decoder thread into `decode` and `sampling`, so the line shows which work a change has to target. `system` in it is the part of a thread's time spent in the kernel, in system calls.
+
+The `capture:` lines show what the remote calls into the encoder process cost: `calls cost …% of a core` splits their processor time into `credentials`, `protection`, `ptrace` and `waiting`. Every call has the payload's credentials raised and the borrowed page made executable before its requests, and put back after, which are system calls; `ptrace` is the requests themselves and `waiting` the time spent asking whether the call has returned.
 Three `[capture]` settings trade quality for CPU. Change one at a time and compare `cpu` at the end of the `status:` lines in `log.txt` (every 30 s; the payload's own processor time, 100 % = one core):
 
 - `capture_bitrate` (default `4000000`, 4 Mbit/s): the size of the picture stream. The payload copies every frame and decodes only key pictures, so a lower rate means a smaller stream to copy and decode. 4 Mbit/s is enough for edge colours at 720p; raise it for 1080p and up, or if dark scenes look blocky in the lights.
 - `sample_hz` (default `8`): key pictures decoded per second. Each costs a remote call into the encoder and a software decode, so `4` halves that work and the lights follow scene cuts a little more slowly.
-- `capture_audio_drain` (default `1`): the sound is not used, but the encoder's audio is still read after every video frame, at the cost of a remote call each time. `4` reads it every fourth frame, `16` every sixteenth, `0` never.
+- `capture_audio_drain` (default `1`): the sound is not used, but the encoder's audio is still read after every video frame, at the cost of a remote call each time. `4` reads it every fourth frame, `16` every sixteenth, `0` never. One call after a frame takes one block, which is about how many arrive in that time; the payload reads the queue until it is empty only when it may have fallen behind.
 
 The encoder takes its bitrate once per boot, so reboot after changing `capture_bitrate`. For `capture_audio_drain`, whether the encoder keeps running with fewer reads can only be seen on a console: go up one step at a time (1 → 4 → 16 → 0), reboot between steps, and stay at the last step where capture kept working.
 
-Two things are set in the build, not in the config: the encoder is held to a quantiser of at least 34 (`minqp` in `src/capture_glint.c`; 18 is Glint's value and 35 is what the console's own Remote Play asks for), which keeps key pictures small on bright scenes.
-
+Two things are set in the build, not in the config: the encoder is held to a quantiser of at least 34 (`minqp` in `src/capture_glint.c`; 18 is Glint's value and 35 is what the console's own Remote Play asks for), which keeps key pictures small on bright scenes, and FFmpeg is built with x86 assembly, which makes each decode 7–17 % faster.
 
 ## Limits
 

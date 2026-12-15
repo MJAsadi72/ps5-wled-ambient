@@ -68,10 +68,101 @@ static volatile int g_error_notified;
 /* Counters for the periodic log line. */
 static unsigned long g_frames_in, g_idr_in, g_decoded, g_dropped;
 static uint64_t g_decode_ms;
+static uint64_t g_idr_bytes;      /* size of every key picture handed to the decoder */
+static size_t g_idr_max;
+static unsigned long g_decoded_at_stats;
+static uint64_t g_decode_ms_at_stats;
 
 /* Second periodic line: what the capture thread spent since the previous one. */
 static sl_capture_counts g_prev_counts;
 static uint64_t g_prev_counts_ms;
+
+/* Steps of the decoder thread in the CPU table; they follow the capture
+ * thread's steps. */
+enum { DEC_CPU_DECODE = SL_CPU_CAP_STAGES, DEC_CPU_SAMPLE, DEC_CPU_STAGES };
+typedef char dec_cpu_steps_fit_in_table[DEC_CPU_STAGES <= WA_CPU_STAGES ? 1 : -1];
+
+/* Third periodic line: which thread, and which step of it, used the CPU time
+ * since the previous one. Percentages are of one core. When the clock tells
+ * them apart, the system (kernel) time of each thread is named too. */
+static void log_cpu_breakdown(uint64_t now)
+{
+    static uint64_t prev_wall, prev_proc;
+    static uint64_t prev_thread[WA_CPU_THREAD_COUNT], prev_sys[WA_CPU_THREAD_COUNT];
+    static uint64_t prev_step[WA_CPU_STAGES];
+    static int whole_process_reported;
+
+    uint64_t proc = wa_cpu_process_ns();
+    /* This thread's reading first, so that all of them are from now. The
+     * other threads publish theirs as they go. */
+    (void)wa_cpu_self_ns(WA_CPU_THREAD_DECODER);
+    uint64_t thread[WA_CPU_THREAD_COUNT], sys[WA_CPU_THREAD_COUNT], step[WA_CPU_STAGES];
+    for (unsigned i = 0; i < WA_CPU_THREAD_COUNT; i++) {
+        thread[i] = wa_cpu_thread_ns(i);
+        sys[i] = wa_cpu_thread_sys_ns(i);
+    }
+    for (unsigned i = 0; i < WA_CPU_STAGES; i++)
+        step[i] = wa_cpu_stage_ns(i);
+
+    if (prev_wall && now > prev_wall) {
+        /* CPU time, in nanoseconds, that is one percent of the interval. */
+        double per_pct = (double)(now - prev_wall) * 10000.0;
+        double total = proc > prev_proc ? (double)(proc - prev_proc) / per_pct : 0.0;
+        if (!wa_cpu_threads_measured()) {
+            wa_log("cpu: %.1f%% of a core; what each thread used is unknown here (%s)",
+                   total, wa_cpu_clock_problem());
+        } else {
+            double t[WA_CPU_THREAD_COUNT], s[WA_CPU_STAGES], y[WA_CPU_THREAD_COUNT];
+            for (unsigned i = 0; i < WA_CPU_THREAD_COUNT; i++) {
+                t[i] = thread[i] > prev_thread[i] ? (double)(thread[i] - prev_thread[i]) / per_pct : 0.0;
+                y[i] = sys[i] > prev_sys[i] ? (double)(sys[i] - prev_sys[i]) / per_pct : 0.0;
+            }
+            for (unsigned i = 0; i < WA_CPU_STAGES; i++)
+                s[i] = step[i] > prev_step[i] ? (double)(step[i] - prev_step[i]) / per_pct : 0.0;
+            /* The clocks count in ticks, so a difference can come out below
+             * zero; it is then nothing. The picture is copied out by the
+             * ReadVideo call itself, so the two steps are one here. */
+            double cap_steps = s[SL_CPU_CAP_KEY] + s[SL_CPU_CAP_READ] + s[SL_CPU_CAP_COPY] +
+                               s[SL_CPU_CAP_PUBLISH] + s[SL_CPU_CAP_AUDIO];
+            double cap_other = t[WA_CPU_THREAD_CAPTURE] - cap_steps;
+            if (cap_other < 0.0) cap_other = 0.0;
+            double dec_steps = s[DEC_CPU_DECODE] + s[DEC_CPU_SAMPLE];
+            double dec_other = t[WA_CPU_THREAD_DECODER] - dec_steps;
+            if (dec_other < 0.0) dec_other = 0.0;
+            double named = t[WA_CPU_THREAD_CAPTURE] + t[WA_CPU_THREAD_DECODER] +
+                           t[WA_CPU_THREAD_MAIN] + t[WA_CPU_THREAD_WEBUI];
+            double rest = total - named;
+            if (rest < 0.0) rest = 0.0;
+            char cap_sys[40], dec_sys[40], main_sys[40], webui_sys[40];
+            if (wa_cpu_split_known()) {
+                snprintf(cap_sys, sizeof(cap_sys), "system %.1f; ", y[WA_CPU_THREAD_CAPTURE]);
+                snprintf(dec_sys, sizeof(dec_sys), "system %.1f; ", y[WA_CPU_THREAD_DECODER]);
+                snprintf(main_sys, sizeof(main_sys), " (system %.1f)", y[WA_CPU_THREAD_MAIN]);
+                snprintf(webui_sys, sizeof(webui_sys), " (system %.1f)", y[WA_CPU_THREAD_WEBUI]);
+            } else {
+                cap_sys[0] = dec_sys[0] = main_sys[0] = webui_sys[0] = '\0';
+            }
+            wa_log("cpu: %.1f%% of a core: capture %.1f%% (%sReadVideo %.1f, audio %.1f, "
+                   "key request %.1f, publish %.1f, other %.1f) | decoder %.1f%% (%sdecode %.1f, "
+                   "sampling %.1f, other %.1f) | main %.1f%%%s | webui %.1f%%%s | rest %.1f%%",
+                   total, t[WA_CPU_THREAD_CAPTURE], cap_sys,
+                   s[SL_CPU_CAP_READ] + s[SL_CPU_CAP_COPY],
+                   s[SL_CPU_CAP_AUDIO], s[SL_CPU_CAP_KEY], s[SL_CPU_CAP_PUBLISH], cap_other,
+                   t[WA_CPU_THREAD_DECODER], dec_sys, s[DEC_CPU_DECODE], s[DEC_CPU_SAMPLE], dec_other,
+                   t[WA_CPU_THREAD_MAIN], main_sys, t[WA_CPU_THREAD_WEBUI], webui_sys, rest);
+            if (!whole_process_reported && named > total * 1.25 + 1.0) {
+                wa_log("cpu: the threads add up to more CPU time than the process used, "
+                       "so their clocks probably count the whole process");
+                whole_process_reported = 1;
+            }
+        }
+    }
+    prev_wall = now;
+    prev_proc = proc;
+    memcpy(prev_thread, thread, sizeof(prev_thread));
+    memcpy(prev_sys, sys, sizeof(prev_sys));
+    memcpy(prev_step, step, sizeof(prev_step));
+}
 
 static void log_capture_counts(uint64_t now)
 {
@@ -82,12 +173,22 @@ static void log_capture_counts(uint64_t now)
         uint64_t frames = c.frames - g_prev_counts.frames;
         uint64_t rv_ms = c.call_ms_sum - g_prev_counts.call_ms_sum;
 #define PER_SEC(field) ((double)(c.field - g_prev_counts.field) / sec)
-        wa_log("capture: %.1f frames/s, trampoline %.1f calls/s, %.0f ptrace/s, %.0f cred/s, "
-               "%.0f polls/s, audio %.1f drains/s (%.0f KB/s), ReadVideo %.1f ms avg, %u ms max, cpu %.1f%%",
-               PER_SEC(frames), PER_SEC(calls), PER_SEC(ptrace_steps), PER_SEC(cred_changes),
-               PER_SEC(polls), PER_SEC(audio_drains), PER_SEC(audio_bytes) / 1024.0,
+        /* The parts of the remote calls were timed on one call in sixteen. */
+#define CALL_CPU(field) (PER_SEC(field) * SL_INJECT_TIMING_EVERY / 10000000.0)
+        wa_log("capture: %.1f frames/s, trampoline %.1f calls/s (calls cost %.1f%% of a core: "
+               "credentials %.1f, protection %.1f, ptrace %.1f, waiting %.1f, other %.1f), "
+               "%.0f ptrace/s, %.0f cred/s, %.0f polls/s, audio %.1f drains/s (%.0f KB/s), "
+               "ReadVideo %.1f ms avg, %u ms max, cpu %.1f%%",
+               PER_SEC(frames), PER_SEC(calls),
+               CALL_CPU(cpu_cred_ns) + CALL_CPU(cpu_prot_ns) + CALL_CPU(cpu_ptrace_ns) +
+                   CALL_CPU(cpu_wait_ns) + CALL_CPU(cpu_other_ns),
+               CALL_CPU(cpu_cred_ns), CALL_CPU(cpu_prot_ns), CALL_CPU(cpu_ptrace_ns),
+               CALL_CPU(cpu_wait_ns), CALL_CPU(cpu_other_ns),
+               PER_SEC(ptrace_steps), PER_SEC(cred_changes), PER_SEC(polls),
+               PER_SEC(audio_drains), PER_SEC(audio_bytes) / 1024.0,
                frames ? (double)rv_ms / (double)frames : 0.0, (unsigned)c.call_ms_max,
                (double)wa_cpu_load_percent());
+#undef CALL_CPU
 #undef PER_SEC
     }
     g_prev_counts = c;
@@ -98,6 +199,7 @@ int sl_server_start(uint16_t port, uint32_t bitrate, uint16_t height, uint32_t f
                     const uint8_t *sps, size_t sps_len, const uint8_t *pps, size_t pps_len)
 {
     (void)port;
+    (void)fps;
     if (sps_len > sizeof(g_sps) || pps_len > sizeof(g_pps)) return -1;
     pthread_mutex_lock(&g_lock);
     memcpy(g_sps, sps, sps_len);
@@ -108,9 +210,10 @@ int sl_server_start(uint16_t port, uint32_t bitrate, uint16_t height, uint32_t f
     g_last_key_ms = 0;  /* ask for an IDR right away */
     pthread_mutex_unlock(&g_lock);
     g.running = 1;
-    wa_log("capture: encoder running %ux%u@%u, %u bit/s, sps %zu B, pps %zu B",
-           (unsigned)(height * 16 / 9), (unsigned)height, (unsigned)fps, (unsigned)bitrate,
-           sps_len, pps_len);
+    /* The encoder can keep other settings than these; the first picture's
+     * size and the key picture sizes below show what it actually delivers. */
+    wa_log("capture: encoder opened, %up and %u bit/s requested, sps %zu B, pps %zu B",
+           (unsigned)height, (unsigned)bitrate, sps_len, pps_len);
     return 0;
 }
 
@@ -182,6 +285,11 @@ uint64_t sl_now_ms(void) { return wa_now_ms(); }
 void sl_sleep_ms(unsigned ms) { wa_sleep_ms(ms); }
 const char *sl_data_dir(void) { return "/data/glint"; }
 
+/* The capture thread's CPU time, for the breakdown in the log. */
+void sl_cpu_thread_attach(void) { wa_cpu_thread_attach(WA_CPU_THREAD_CAPTURE); }
+uint64_t sl_cpu_thread_ns(void) { return wa_cpu_self_ns(WA_CPU_THREAD_CAPTURE); }
+void sl_cpu_stage_add(unsigned stage, uint64_t ns) { wa_cpu_stage_add(stage, ns); }
+
 void sl_notify(int error, const char *fmt, ...)
 {
     char text[256];
@@ -214,6 +322,7 @@ static size_t put_nal(uint8_t *dst, const uint8_t *nal, size_t len)
 static void *decoder_main(void *arg)
 {
     (void)arg;
+    wa_cpu_thread_attach(WA_CPU_THREAD_DECODER);
     h264dec *dec = h264dec_open(g_threads);
     if (!dec) {
         wa_notify("WLED Ambient: the H.264 decoder failed to start.");
@@ -246,26 +355,49 @@ static void *decoder_main(void *arg)
         }
         size_t n = put_nal(au, g_sps, g_sps_len);
         n += put_nal(au + n, g_pps, g_pps_len);
-        memcpy(au + n, g_pending, g_pending_len);
-        n += g_pending_len;
+        const size_t idr_len = g_pending_len;
+        memcpy(au + n, g_pending, idr_len);
+        n += idr_len;
         g_have_pending = 0;
         pthread_mutex_unlock(&g_lock);
 
         uint64_t t0 = wa_now_ms();
+        uint64_t cpu_at = wa_cpu_self_ns(WA_CPU_THREAD_DECODER);
         wa_frame f;
         int rc = h264dec_decode(dec, au, n, &f);
+        uint64_t cpu_now = wa_cpu_self_ns(WA_CPU_THREAD_DECODER);
+        wa_cpu_stage_add(DEC_CPU_DECODE, cpu_now - cpu_at);
         g_decode_ms += wa_now_ms() - t0;
         if (rc == 1) {
-            if (g_decoded++ == 0) wa_log("capture: first picture %dx%d", f.width, f.height);
+            if (g_decoded++ == 0) {
+                wa_log("capture: first picture %dx%d", f.width, f.height);
+                if (f.height != sl_opts.height)
+                    wa_log("capture: the encoder delivers %ux%u pictures, not the %up asked for",
+                           (unsigned)f.width, (unsigned)f.height, (unsigned)sl_opts.height);
+            }
+            g_idr_bytes += idr_len;
+            if (idr_len > g_idr_max) g_idr_max = idr_len;
             g_cb(&f, g_user);
         }
+        /* Colours of the LEDs from the new picture (the callback above). */
+        wa_cpu_stage_add(DEC_CPU_SAMPLE, wa_cpu_self_ns(WA_CPU_THREAD_DECODER) - cpu_now);
 
         uint64_t now = wa_now_ms();
         if (now - last_stats >= 10000) {
-            wa_log("capture: %lu frames, %lu IDR, %lu decoded (%.1f ms avg), %lu dropped",
+            unsigned long decoded_now = g_decoded - g_decoded_at_stats;
+            uint64_t decode_ms_now = g_decode_ms - g_decode_ms_at_stats;
+            wa_log("capture: %lu frames, %lu IDR, %lu decoded (%.1f ms avg, %.1f ms last 10 s), "
+                   "%lu dropped, key pictures %.1f KB avg, %.1f KB max",
                    g_frames_in, g_idr_in, g_decoded,
-                   g_decoded ? (double)g_decode_ms / (double)g_decoded : 0.0, g_dropped);
+                   g_decoded ? (double)g_decode_ms / (double)g_decoded : 0.0,
+                   decoded_now ? (double)decode_ms_now / (double)decoded_now : 0.0,
+                   g_dropped,
+                   g_decoded ? (double)g_idr_bytes / (double)g_decoded / 1024.0 : 0.0,
+                   (double)g_idr_max / 1024.0);
+            g_decoded_at_stats = g_decoded;
+            g_decode_ms_at_stats = g_decode_ms;
             log_capture_counts(now);
+            log_cpu_breakdown(now);
             last_stats = now;
         }
     }

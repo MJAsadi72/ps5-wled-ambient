@@ -167,9 +167,75 @@ typedef struct sl_capture_counts {
     uint64_t audio_bytes;   /* bytes they returned */
     uint64_t call_ms_sum;   /* wall time spent in ReadVideo calls */
     uint32_t call_ms_max;
+    /* CPU time of the parts of the remote calls, over the calls that were
+     * sampled: one in SL_INJECT_TIMING_EVERY (see sl_inject_counts). */
+    uint64_t cpu_cred_ns;
+    uint64_t cpu_prot_ns;
+    uint64_t cpu_ptrace_ns;
+    uint64_t cpu_wait_ns;
+    uint64_t cpu_other_ns;
 } sl_capture_counts;
 
+/* One remote call in this many has the CPU time of its parts counted. */
+#define SL_INJECT_TIMING_EVERY 16
+
 void sl_capture_get_counts(sl_capture_counts *out);
+
+/* Local addition: CPU time, for the payload's breakdown of its CPU use
+ * (src/cpu_load.c). The capture thread registers itself when it starts
+ * (sl_cpu_thread_attach) and adds the CPU time of each step of its loop
+ * with sl_cpu_stage_add(). The steps are counted in the payload's table;
+ * they come before the decoder's. */
+enum {
+    SL_CPU_CAP_KEY = 0,   /* asking the encoder for a key picture */
+    SL_CPU_CAP_READ,      /* ReadVideo: the remote call and the wait for it */
+    SL_CPU_CAP_COPY,      /* copying the picture out of the encoder process */
+    SL_CPU_CAP_PUBLISH,   /* looking for a key picture and keeping it */
+    SL_CPU_CAP_AUDIO,     /* draining the encoder's audio */
+    SL_CPU_CAP_STAGES
+};
+void     sl_cpu_thread_attach(void);
+uint64_t sl_cpu_thread_ns(void);
+void     sl_cpu_stage_add(unsigned stage, uint64_t ns);
+
+/* Local addition: how the encoder's audio queue is read (see the live loop
+ * in capture_ps5.c). A block of 1024 samples (64/3 ms at 48 kHz) arrives for
+ * every three video frames read in four, so one ReadAudio after a frame keeps
+ * up with the queue: a second call after one block came back only confirms
+ * that nothing else waits, and costs a remote call. The queue is read until
+ * it is empty when it may have fallen behind: after a due drain was skipped,
+ * when a drain is due after several frames, or when the time passed since
+ * `count_ms` accounts for two more blocks than were read. */
+typedef struct sl_audio_drain {
+    int64_t  count_ms;   /* when `blocks` started to count; 0 until the first drain */
+    uint32_t blocks;     /* blocks read since then */
+    int      skipped;    /* a due drain was skipped */
+} sl_audio_drain;
+
+/* Whether the queue is to be read until it is empty at `now_ms`. */
+static inline int sl_audio_drain_begin(sl_audio_drain *d, int drain_every, int64_t now_ms)
+{
+    int all = drain_every > 1 || d->skipped ||
+              (now_ms - d->count_ms) * 3 > (int64_t)(d->blocks + 2) * 64;
+    d->skipped = 0;
+    return all;
+}
+
+/* A block came back. */
+static inline void sl_audio_drain_read(sl_audio_drain *d)
+{
+    d->blocks++;
+}
+
+/* The drain is over. When the queue was to be read until it is empty and the
+ * last call returned nothing, it is empty: the count starts again. */
+static inline void sl_audio_drain_end(sl_audio_drain *d, int all, int emptied, int64_t now_ms)
+{
+    if (all && emptied) {
+        d->count_ms = now_ms;
+        d->blocks = 0;
+    }
+}
 
 /* ---- helpers ---- */
 uint64_t sl_now_ms(void);

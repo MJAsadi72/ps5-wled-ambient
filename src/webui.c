@@ -293,6 +293,8 @@ static void handle_client(int fd)
 static void *webui_thread(void *arg)
 {
     (void)arg;
+    /* Its CPU time goes into the periodic breakdown in the log. */
+    wa_cpu_thread_attach(WA_CPU_THREAD_WEBUI);
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     if (srv < 0)
         return NULL;
@@ -313,6 +315,8 @@ static void *webui_thread(void *arg)
     while (g_run) {
         struct pollfd pfd = {.fd = srv, .events = POLLIN};
         int pr = poll(&pfd, 1, 500);
+        /* Its CPU time goes into the periodic breakdown in the log. */
+        (void)wa_cpu_self_ns(WA_CPU_THREAD_WEBUI);
         if (pr < 0) {
             if (errno == EINTR)
                 continue;
