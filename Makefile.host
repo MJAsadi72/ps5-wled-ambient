@@ -17,7 +17,7 @@ CORE := src/config.c src/runtime.c src/service.c src/log.c src/stop.c src/hfr.c 
 
 FAKE_CONSOLE := $(OUT)/wled-ambient-fakeconsole
 
-all: $(OUT)/wled-ambient $(OUT)/test_led_layout $(FAKE_CONSOLE)
+all: $(OUT)/wled-ambient $(OUT)/test_led_layout $(OUT)/test_cpu_load $(FAKE_CONSOLE)
 
 deps: $(DEPS)/lib/libavcodec.a
 
@@ -33,6 +33,11 @@ $(OUT)/test_led_layout: tests/test_led_layout.c src/config.c src/led_layout.c
 	@mkdir -p $(OUT)
 	$(CC) $(COMMON) -Wno-unused-parameter -o $@ tests/test_led_layout.c src/config.c src/led_layout.c
 
+# Search for a thread's tick counters, which only the console build performs.
+$(OUT)/test_cpu_load: tests/test_cpu_load.c src/cpu_load.c src/cpu_load.h src/log.h
+	@mkdir -p $(OUT)
+	$(CC) $(COMMON) -o $@ tests/test_cpu_load.c
+
 # Console capture path on Linux (fake encoder). Run with WA_FAKE_H264=path/to/file.h264
 $(FAKE_CONSOLE): src/main.c $(CORE) src/capture_glint.c src/capture_file.c src/h264dec.c \
                   tests/fake_glint_backend.c
@@ -41,8 +46,9 @@ $(FAKE_CONSOLE): src/main.c $(CORE) src/capture_glint.c src/capture_file.c src/h
 	    src/main.c $(CORE) src/capture_glint.c src/capture_file.c src/h264dec.c \
 	    tests/fake_glint_backend.c -L$(DEPS)/lib -lavcodec -lavutil -lpthread -lm
 
-check: $(OUT)/test_led_layout
+check: $(OUT)/test_led_layout $(OUT)/test_cpu_load
 	$(OUT)/test_led_layout
+	$(OUT)/test_cpu_load
 
 clean:
 	rm -rf $(OUT)
