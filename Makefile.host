@@ -21,7 +21,7 @@ all: $(OUT)/wled-ambient $(OUT)/test_led_layout $(OUT)/test_cpu_load $(FAKE_CONS
 
 deps: $(DEPS)/lib/libavcodec.a
 
-$(DEPS)/lib/libavcodec.a:
+$(DEPS)/lib/libavcodec.a: scripts/build-ffmpeg.sh
 	scripts/build-ffmpeg.sh host
 
 $(OUT)/wled-ambient: src/main.c $(CORE) src/capture_file.c src/h264dec.c

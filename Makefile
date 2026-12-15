@@ -38,7 +38,7 @@ all: $(ELF)
 
 deps: $(DEPS)/lib/libavcodec.a
 
-$(DEPS)/lib/libavcodec.a:
+$(DEPS)/lib/libavcodec.a: scripts/build-ffmpeg.sh
 	scripts/build-ffmpeg.sh ps5
 
 $(ELF): $(CORE) $(CAPTURE) $(wildcard src/*.h) | deps

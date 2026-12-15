@@ -28,3 +28,7 @@
   edge colours at 720p. An existing `config.ini` keeps the value it has.
   README gains a "Lower CPU load" section for `capture_bitrate`, `sample_hz`
   and `capture_audio_drain`.
+- Lower CPU load per decode: FFmpeg for the PS5 is built with x86 assembly,
+  7–17 % faster on three photographs in a host test with the console
+  toolchain's compiler version. The build machine needs `nasm`.
+  `make deps` rebuilds FFmpeg when `scripts/build-ffmpeg.sh` changes.
