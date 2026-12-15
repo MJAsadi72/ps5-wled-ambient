@@ -30,9 +30,31 @@ typedef struct sl_inject {
      * (find_code_trap() in inject.c), so that no page's protection needs to
      * be changed for a call. 0 until looked for; code_trap_none is set when
      * none was found near the first function called, and the calls use the
-     * scratch window as before. */
+     * scratch window as before.
+     *
+     * probe_fn, if it is set before the first call, is a function of the
+     * target that can be called at any time without effect (the capture sets
+     * its getpid). Each int3 found in the target's code is tried with a call
+     * of that function before the calls rely on it. Without it, only a page
+     * the kernel reports as executable is used, untried. A page the kernel
+     * reports as writable, or not as mapped, is never used.
+     *
+     * What the search found, for the log. */
     intptr_t code_trap;
     int      code_trap_none;
+    intptr_t probe_fn;
+    intptr_t code_trap_near;     /* the function its pages were searched around */
+    int      code_page_prot;     /* the protection the kernel reports for that
+                                  * function's page */
+    unsigned char code_pages;   /* pages looked at */
+    unsigned char code_mapped;  /* of them mapped, as the kernel reports */
+    unsigned char code_exec;     /* of them executable, as the kernel reports */
+    unsigned char code_read;    /* pages that were read */
+    unsigned char code_cc;      /* pages read that hold a byte 0xCC */
+    unsigned char code_tried;   /* int3s tried with a call of probe_fn */
+    signed char   code_trap_tested; /* 1: the int3 in use passed that call.
+                                      * -1: it passed, and a later call could
+                                      * not return to it */
     /* Memory to copy out of the target after the next call, while the
      * call's last credential window is still open: from copy_src to
      * copy_dst, if the call returns more than 0 and at most copy_cap bytes.

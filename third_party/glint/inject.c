@@ -533,34 +533,84 @@ static uint8_t g_code_page[0x1000];
  *
  * The pages searched are those around the function that is about to be
  * called. That is library code, which does not change while the payload
- * runs. A page is only used if the kernel reports it as executable. If no
- * such byte is found, the calls of this payload use the scratch window as
- * before.
+ * runs. Every page is read, whether or not the kernel reports it as mapped
+ * or executable, but a byte is only taken from a page the kernel reports
+ * as mapped and not writable: the bytes of a writable page could change
+ * under the call that ends on them. An int3 that is found is tried with a
+ * call of the target's own function that cannot matter (ctx->probe_fn)
+ * before the calls rely on it. Without such a function, only a page the
+ * kernel reports as executable is used, without being tried.
  */
+static int64_t call_remote(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int save_fp,
+                           int expect_ms, int may_block);
+
+/* Read one page of the target into g_code_page. 0 if it was read whole. */
+static int read_code_page(sl_inject *ctx, intptr_t a)
+{
+    struct ptrace_io_desc io = {
+        .piod_op = PIOD_READ_D,
+        .piod_offs = (void *)a,
+        .piod_addr = g_code_page,
+        .piod_len = sizeof(g_code_page),
+    };
+    return inj_ptrace(PT_IO, tracee(ctx), &io, 0) == 0 && io.piod_len == sizeof(g_code_page);
+}
+
 static void find_code_trap(sl_inject *ctx, intptr_t fn)
 {
     ctx->code_trap_none = 1;
+    ctx->code_trap_near = fn;
     intptr_t base = fn & ~(intptr_t)0xfff;
     for (int d = 0; d < SL_CODE_TRAP_PAGES; d++) {
         for (int dir = 0; dir < 2; dir++) {
             if (d == 0 && dir == 1) break;
             intptr_t a = base + (dir ? (intptr_t)d : -(intptr_t)d) * 0x1000;
             int prot = kernel_get_vmem_protection(ctx->target_pid, a, sizeof(g_code_page));
-            if (prot < 0 || !(prot & PROT_EXEC)) continue;
-            struct ptrace_io_desc io = {
-                .piod_op = PIOD_READ_D,
-                .piod_offs = (void *)a,
-                .piod_addr = g_code_page,
-                .piod_len = sizeof(g_code_page),
-            };
-            if (inj_ptrace(PT_IO, tracee(ctx), &io, 0) != 0 || io.piod_len != sizeof(g_code_page))
-                continue;
+            ctx->code_pages++;
+            if (a == base) ctx->code_page_prot = prot;
+            int reported = prot >= 0;   /* mapped, as the kernel reports it */
+            if (reported) {
+                ctx->code_mapped++;
+                if (prot & PROT_EXEC) ctx->code_exec++;
+            }
+            /* A page the target can write is never used, as its bytes could
+             * change under the call that ends on them. Without a function to
+             * try an int3 with, only a page the kernel reports as executable
+             * is read. Every other page is read whether or not the kernel
+             * reports it as mapped; the log shows how many were read. */
+            if (reported && (prot & PROT_WRITE)) continue;
+            if (!ctx->probe_fn && !(reported && (prot & PROT_EXEC))) continue;
+            if (!read_code_page(ctx, a)) continue;
+            ctx->code_read++;
             const uint8_t *hit = memchr(g_code_page, 0xcc, sizeof(g_code_page));
-            if (hit) {
-                ctx->code_trap = a + (hit - g_code_page);
-                ctx->code_trap_none = 0;
+            if (!hit) continue;
+            ctx->code_cc++;
+            /* Only a page the kernel reports as mapped is used: of one it
+             * does not report, it cannot say that the target cannot write
+             * it. */
+            if (!reported) continue;
+            ctx->code_trap = a + (hit - g_code_page);
+            ctx->code_trap_none = 0;
+            if (!ctx->probe_fn) return;
+
+            /* Try it with a call of the target's own function that cannot
+             * matter. If the page cannot be run, the target stops at the int3
+             * instead of on it and call_remote drops that int3 (the next page
+             * is then tried). */
+            ctx->code_tried++;
+            const uint64_t no_args[6] = { 0 };
+            int64_t rc = call_remote(ctx, ctx->probe_fn, no_args, 0, 0, 0);
+            if (ctx->code_trap && rc != SL_CALL_ERROR) {
+                ctx->code_trap_tested = 1;
                 return;
             }
+            int unusable = ctx->code_trap == 0;
+            ctx->code_trap = 0;
+            ctx->code_trap_none = 1;
+            ctx->code_trap_tested = 0;
+            /* Any other failure is not the page's: the calls use the scratch
+             * window, as after a call that fails any other way. */
+            if (!unusable) return;
         }
     }
 }
@@ -730,6 +780,8 @@ static int64_t call_remote(sl_inject *ctx, intptr_t fn, const uint64_t args[6], 
     struct reg cur;
     /* The expected duration is slept once, before the very first poll. */
     int first_wait_ms = expect_ms > 0 ? expect_ms : 0;
+    /* The target stopped at the int3 in its own code, which it cannot run. */
+    int stopped_at_trap = 0;
 
     /* No window while the target runs: each pass opens one only once it has
      * stopped, to read the registers and either collect the result or
@@ -775,6 +827,21 @@ static int64_t call_remote(sl_inject *ctx, intptr_t fn, const uint64_t args[6], 
             break;
         }
 
+        /* The target stopped at the int3 in its own code, on trying to run
+         * from there: that page cannot be executed, and nothing has run in
+         * it. The call is dropped and the target resumes where it was,
+         * without the signal. From now on the calls use the scratch window
+         * (local addition). */
+        if (regs_read && in_code && cur.r_rip == (int64_t)trap &&
+            (sig == SIGSEGV || sig == SIGBUS)) {
+            ctx->stage = "code-trap-fault";
+            ctx->code_trap_tested = -1;
+            ctx->code_trap = 0;
+            ctx->code_trap_none = 1;
+            stopped_at_trap = 1;
+            break;
+        }
+
         /* Forward every signal except SIGSTOP (17) and SIGCONT (19), which
          * the kernel delivered to interrupt the trampoline rather than to
          * the target. */
@@ -794,8 +861,9 @@ static int64_t call_remote(sl_inject *ctx, intptr_t fn, const uint64_t args[6], 
     }
 
     /* The call was started but never trapped: force the target to stop. (After
-     * a failed setup step it never left the stopped state.) */
-    if (setup && !ok) {
+     * a failed setup step it never left the stopped state, and a stop at the
+     * int3 in its own code left it stopped.) */
+    if (setup && !ok && !stopped_at_trap) {
         ctx->stage = "timeout-stop";
         timing_mark(&g_cpu_wait);
         kill(pid, SIGSTOP);

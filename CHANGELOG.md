@@ -70,9 +70,13 @@
   address on its stack and changes no page protection. In the host test of
   the injector, a video frame now makes 25 ptrace requests instead of 34
   and no change of page protection; on the console a change of protection
-  cost about 57 us against 15 us for a ptrace request. If the encoder's code
-  has no such byte near the functions called, the calls use the borrowed
-  page as before, and `log.txt` says which of the two is in use.
+  cost about 57 us against 15 us for a ptrace request. The `int3` is looked
+  for once, in the pages around the first function called, and each one
+  found is tried with a call of the target's `getpid` before the calls rely
+  on it; a page the kernel reports as writable is never used. If none can
+  be used, the calls go through the borrowed page as before. A line at
+  startup in the injector's own log (`/data/glint/capture.log`) says which
+  of the two is in use and what the search found.
 - The encoder's audio is read once after a frame instead of until its queue
   is empty, which cost a second remote call for almost every frame. The
   queue is still read until it is empty when it may have fallen behind.

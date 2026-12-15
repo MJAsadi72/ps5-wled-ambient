@@ -496,6 +496,9 @@ static void capture_session(void)
             (unsigned long long)getpid_fn);
     if (!init || !mode || !open_video || !enable_scan || !ra_set || !ra_change || !ra_clear || !getpid_fn)
         goto done;
+    /* getpid is the call the injector tries an int3 in the target's code
+     * with (find_code_trap() in inject.c). */
+    ctx.probe_fn = getpid_fn;
 
     uint64_t no_args[6] = { 0 };
     /* Startup reset: clear the arbitrator callbacks before any Initialize. */
@@ -788,13 +791,28 @@ attempt_failed:
 
     /* Which int3 the target returns to after a call (find_code_trap() in
      * inject.c): one in its own code, or one written into the borrowed
-     * window, which is made executable for each call. */
+     * window, which is made executable for each call. The line says what
+     * the search for it found, in case none can be used. */
     if (ctx.code_trap)
-        cap_log("remote calls return to an int3 in the target's code at 0x%llx\n",
-                (unsigned long long)ctx.code_trap);
+        cap_log("remote calls return to an int3 in the target's code at 0x%llx "
+                "(%s; %u pages around 0x%llx: %u mapped, %u executable, %u read, %u with an int3)\n",
+                (unsigned long long)ctx.code_trap,
+                ctx.code_trap_tested > 0 ? "tried with a call of getpid" :
+                "as the kernel reports its page executable",
+                (unsigned)ctx.code_pages,
+                (unsigned long long)(ctx.code_trap_near & ~(intptr_t)0xfff),
+                (unsigned)ctx.code_mapped, (unsigned)ctx.code_exec, (unsigned)ctx.code_read,
+                (unsigned)ctx.code_cc);
     else if (ctx.code_trap_none)
-        cap_log("no int3 in the target's code near 0x%llx: calls use the scratch window, "
-                "made executable for each call\n", (unsigned long long)malloc_fn);
+        cap_log("no int3 in the target's code to return to: %u pages around 0x%llx, "
+                "%u mapped and %u of them executable as the kernel reports it, %u read, "
+                "%u with an int3, %u tried with a call; the kernel reports protection "
+                "0x%x for the page of the first function called. Calls use the scratch "
+                "window, made executable for each call\n",
+                (unsigned)ctx.code_pages,
+                (unsigned long long)(ctx.code_trap_near & ~(intptr_t)0xfff),
+                (unsigned)ctx.code_mapped, (unsigned)ctx.code_exec, (unsigned)ctx.code_read,
+                (unsigned)ctx.code_cc, (unsigned)ctx.code_tried, (unsigned)ctx.code_page_prot);
 
     /* A decoder needs an IDR first, so ask for one before reading. */
     intptr_t request_key = sl_resolve_in(ctx.target_pid, "libSceAvcap2.sprx", "sceAvcap2RequestKeyFrame");
@@ -894,6 +912,13 @@ attempt_failed:
             cap_log("capture restart requested; ending session\n");
             g_restart_pending = 1;
             break;
+        }
+        /* The int3 in the target's code that calls return to could not be
+         * returned to after all (call_remote in inject.c); said once. */
+        if (ctx.code_trap_tested == -1) {
+            ctx.code_trap_tested = -2;
+            cap_log("the int3 in the target's code cannot be returned to any more: "
+                    "calls use the scratch window from now on\n");
         }
 
         /* CPU time of each step, for the payload's periodic line. */
