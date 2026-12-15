@@ -500,7 +500,6 @@ static int64_t now_ms(void)
 #define SL_CALL_MAX_RESTARTS 4
 #define SL_SIGTRAP 5
 #define SL_SCRATCH_TRAP_OFF 0xf00
-#define SL_SCRATCH_REGION 0x4000
 #define SL_CALL_STACK_RESERVE 0x208
 
 /* How long, in milliseconds, the window of a call that is not expected to
@@ -530,6 +529,9 @@ static uint8_t g_code_page[0x1000];
  * wherever it lies in an instruction. Nothing is written to the code and no
  * protection is changed; the return address on the stack remains the only
  * write into the target.
+ *
+ * When no such byte can be used, the calls return to the scratch window
+ * without a change of protection (call_remote below).
  *
  * The pages searched are those around the function that is about to be
  * called. That is library code, which does not change while the payload
@@ -617,12 +619,10 @@ static void find_code_trap(sl_inject *ctx, intptr_t fn)
 
 /*
  * Remote call. The target returns to an int3 after running fn: one in its
- * own code where find_code_trap() found one, otherwise one written at
- * scratch+0xf00, for which the scratch window is made executable for the
- * call. It points the target's return address at the int3, runs fn, and
- * waits for the trap. Afterwards restores the return slot, registers,
- * optional FP state and, for the scratch window, the trap byte and the page
- * protection.
+ * own code where find_code_trap() found one, otherwise one at scratch+0xf00
+ * in the scratch window. It points the target's return address at the int3,
+ * runs fn, and waits for the stop. Afterwards restores the return slot,
+ * registers, optional FP state and, where it was written, the trap byte.
  *
  * The ptrace requests run inside credential windows (see sl_cred): one for
  * the setup and one for the teardown.
@@ -631,14 +631,18 @@ static void find_code_trap(sl_inject *ctx, intptr_t fn)
  * (ReadVideo waiting for the next frame): the first poll for its result
  * is delayed by that much.
  *
- * Local modifications. The protection of the scratch window and the payload's
- * own credentials are read from the kernel once, not for every call: neither
- * changes, as each call puts the protection back. When ctx asks for it
- * (copy_src etc.), memory is copied out of the target in the window of the
- * teardown, which saves a window of its own. A call that is not expected to
- * block (may_block is 0) keeps the window of its setup open until it has
- * trapped, which saves closing it and opening it again; if the call takes
- * longer than SL_FAST_WINDOW_MS, the window is closed as for any other.
+ * Local modifications. The scratch window is not made executable for a call,
+ * as upstream does: the window cannot be run, so the instruction fetch at
+ * the return address faults, and that stop ends the call as the int3 would
+ * (see scratch_trap_fault in inject.h). Nothing is changed in the page's
+ * protection, which was the most expensive part of a call. The payload's
+ * own credentials are read from the kernel once, not for every call. When
+ * ctx asks for it (copy_src etc.), memory is copied out of the target in
+ * the window of the teardown, which saves a window of its own. A call that
+ * is not expected to block (may_block is 0) keeps the window of its setup
+ * open until it has trapped, which saves closing it and opening it again; if
+ * the call takes longer than SL_FAST_WINDOW_MS, the window is closed as for
+ * any other.
  */
 static int64_t call_remote(sl_inject *ctx, intptr_t fn, const uint64_t args[6], int save_fp,
                            int expect_ms, int may_block)
@@ -671,23 +675,17 @@ static int64_t call_remote(sl_inject *ctx, intptr_t fn, const uint64_t args[6], 
     pid_t pid = ctx->target_pid;
     pid_t tid = tracee(ctx);
     /* Where the call returns to: an int3 in the target's code if one was
-     * found (find_code_trap, looked for once), else one in the scratch
-     * window, which is made executable for the call. */
+     * found (find_code_trap, looked for once), else scratch+0xf00 in the
+     * scratch window. Upstream makes the window executable for the call;
+     * the window is left as it is here (local addition): it cannot be run,
+     * so the instruction fetch there faults, and that stop ends the call
+     * as the int3 would. The first call through the window writes the int3
+     * all the same, in case the window can be run; if that call ends by a
+     * fault at the byte, none is written again. */
     if (!ctx->code_trap && !ctx->code_trap_none) find_code_trap(ctx, fn);
     int in_code = ctx->code_trap != 0;
     intptr_t trap = in_code ? ctx->code_trap : ctx->scratch + SL_SCRATCH_TRAP_OFF;
-    intptr_t region = trap & ~(intptr_t)(SL_SCRATCH_REGION - 1);
-
-    /* The protection of the scratch window: read when the payload first
-     * calls the target through it, and put back after every such call. */
-    int prot = 0;
-    if (!in_code && !ctx->prot_known) {
-        timing_mark(&g_cpu_prot);
-        ctx->prot = kernel_get_vmem_protection(pid, region, SL_SCRATCH_REGION);
-        if (ctx->prot < 0) goto done;
-        ctx->prot_known = 1;
-    }
-    if (!in_code) prot = ctx->prot;
+    int write_trap = !in_code && !ctx->scratch_trap_fault;
 
     sl_cred cred;
     if (cred_load(&cred) != 0) goto done;
@@ -701,7 +699,7 @@ static int64_t call_remote(sl_inject *ctx, intptr_t fn, const uint64_t args[6], 
     intptr_t call_sp = 0;
     int ok = 0;
     /* What has been changed in the target so far and must be put back. */
-    int regs_saved = 0, fp_saved = 0, prot_raised = 0, trap_written = 0, stack_written = 0;
+    int regs_saved = 0, fp_saved = 0, trap_written = 0, stack_written = 0;
     /* Whether every setup step so far succeeded. */
     int setup;
 
@@ -726,17 +724,11 @@ static int64_t call_remote(sl_inject *ctx, intptr_t fn, const uint64_t args[6], 
         setup = io_xfer(PIOD_READ_D, pid, call_sp, &old_word, sizeof(old_word)) == 0;
     }
 
-    if (setup && !in_code) {
-        timing_mark(&g_cpu_prot);
-        prot_raised = kernel_set_vmem_protection(pid, region, SL_SCRATCH_REGION, prot | PROT_EXEC) == 0;
-        setup = prot_raised;
-    }
-
-    if (setup && !in_code) {
+    if (setup && write_trap) {
         ctx->stage = "write-trap";
         setup = io_xfer(PIOD_READ_D, pid, trap, &old_trap_byte, 1) == 0;
     }
-    if (setup && !in_code) {
+    if (setup && write_trap) {
         trap_written = 1;
         setup = io_xfer(PIOD_WRITE_D, pid, trap, &int3, 1) == 0;
     }
@@ -827,18 +819,27 @@ static int64_t call_remote(sl_inject *ctx, intptr_t fn, const uint64_t args[6], 
             break;
         }
 
-        /* The target stopped at the int3 in its own code, on trying to run
-         * from there: that page cannot be executed, and nothing has run in
-         * it. The call is dropped and the target resumes where it was,
-         * without the signal. From now on the calls use the scratch window
-         * (local addition). */
-        if (regs_read && in_code && cur.r_rip == (int64_t)trap &&
-            (sig == SIGSEGV || sig == SIGBUS)) {
-            ctx->stage = "code-trap-fault";
-            ctx->code_trap_tested = -1;
-            ctx->code_trap = 0;
-            ctx->code_trap_none = 1;
-            stopped_at_trap = 1;
+        /* The target stopped at the return address itself, on trying to run
+         * an instruction from there: nothing has run. (local addition) */
+        if (regs_read && cur.r_rip == (int64_t)trap) {
+            if (in_code) {
+                /* The int3 in its own code: that page cannot be executed.
+                 * The call is dropped and the target resumes where it was,
+                 * without the signal. From now on the calls use the scratch
+                 * window. */
+                ctx->stage = "code-trap-fault";
+                ctx->code_trap_tested = -1;
+                ctx->code_trap = 0;
+                ctx->code_trap_none = 1;
+                stopped_at_trap = 1;
+                break;
+            }
+            /* The int3 in the scratch window: the window cannot be run, as
+             * the first call through it shows. The call has returned, and
+             * no byte needs to be written for the calls after it. */
+            result = cur.r_rax;
+            ok = 1;
+            ctx->scratch_trap_fault = 1;
             break;
         }
 
@@ -903,15 +904,8 @@ static int64_t call_remote(sl_inject *ctx, intptr_t fn, const uint64_t args[6], 
         window_ok = cred_restore(&cred);
     }
 
-    ctx->stage = "restore-protection";
-    int prot_ok = 1;
-    if (prot_raised) {
-        timing_mark(&g_cpu_prot);
-        prot_ok = kernel_set_vmem_protection(pid, region, SL_SCRATCH_REGION, prot) == 0;
-    }
-
     ctx->stage = "complete";
-    if (!window_ok || !regs_ok || !fp_ok || !prot_ok) result = SL_CALL_ERROR;
+    if (!window_ok || !regs_ok || !fp_ok) result = SL_CALL_ERROR;
     else if (!ok) result = SL_CALL_ERROR;
 
 done:

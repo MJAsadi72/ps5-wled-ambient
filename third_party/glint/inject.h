@@ -8,7 +8,9 @@
 
 /*
  * Ptrace injector: stops a system process, borrows a writable page as scratch
- * and runs single function calls in it through a trap trampoline.
+ * and runs single function calls in it through a trap trampoline. (Local
+ * modification: the borrowed page is not made executable; see
+ * scratch_trap_fault below.)
  */
 typedef struct sl_inject {
     pid_t    target_pid;
@@ -23,14 +25,11 @@ typedef struct sl_inject {
     int      last_errno;     /* errno from the last failed operation */
     uint64_t last_rip;       /* target RIP at attach, for diagnostics */
     int      last_prot;      /* protection read for the scratch page, for diagnostics */
-    /* Local additions, see inj_call_wait(). */
-    int      prot;           /* protection of the scratch window when the payload attached */
-    int      prot_known;     /* `prot` has been read */
     /* Local addition: an int3 in the target's own code that calls return to
-     * (find_code_trap() in inject.c), so that no page's protection needs to
-     * be changed for a call. 0 until looked for; code_trap_none is set when
+     * (find_code_trap() in inject.c), so that no trap byte needs to be
+     * written for a call. 0 until looked for; code_trap_none is set when
      * none was found near the first function called, and the calls use the
-     * scratch window as before.
+     * scratch window.
      *
      * probe_fn, if it is set before the first call, is a function of the
      * target that can be called at any time without effect (the capture sets
@@ -55,6 +54,13 @@ typedef struct sl_inject {
     signed char   code_trap_tested; /* 1: the int3 in use passed that call.
                                       * -1: it passed, and a later call could
                                       * not return to it */
+    /* Local addition. A call through the scratch window makes the target
+     * return to scratch+0xf00 without the window being made executable, as
+     * upstream does: the window cannot be run, so the instruction fetch there
+     * faults and that stop ends the call. The first such call writes an int3
+     * there all the same and puts it back, in case the window can be run. */
+    int      scratch_trap_fault; /* 1: that call ended by a fault at the byte,
+                                  * so no byte is written from then on */
     /* Memory to copy out of the target after the next call, while the
      * call's last credential window is still open: from copy_src to
      * copy_dst, if the call returns more than 0 and at most copy_cap bytes.

@@ -790,9 +790,9 @@ attempt_failed:
     if (!frame_buf || !read_video) goto done;
 
     /* Which int3 the target returns to after a call (find_code_trap() in
-     * inject.c): one in its own code, or one written into the borrowed
-     * window, which is made executable for each call. The line says what
-     * the search for it found, in case none can be used. */
+     * inject.c): one in its own code, or the one at the borrowed window,
+     * which is not made executable. The line says what the search for one
+     * in the code found, in case none can be used. */
     if (ctx.code_trap)
         cap_log("remote calls return to an int3 in the target's code at 0x%llx "
                 "(%s; %u pages around 0x%llx: %u mapped, %u executable, %u read, %u with an int3)\n",
@@ -807,12 +807,15 @@ attempt_failed:
         cap_log("no int3 in the target's code to return to: %u pages around 0x%llx, "
                 "%u mapped and %u of them executable as the kernel reports it, %u read, "
                 "%u with an int3, %u tried with a call; the kernel reports protection "
-                "0x%x for the page of the first function called. Calls use the scratch "
-                "window, made executable for each call\n",
+                "0x%x for the page of the first function called. Calls return to the scratch "
+                "window, which is not made executable: %s\n",
                 (unsigned)ctx.code_pages,
                 (unsigned long long)(ctx.code_trap_near & ~(intptr_t)0xfff),
                 (unsigned)ctx.code_mapped, (unsigned)ctx.code_exec, (unsigned)ctx.code_read,
-                (unsigned)ctx.code_cc, (unsigned)ctx.code_tried, (unsigned)ctx.code_page_prot);
+                (unsigned)ctx.code_cc, (unsigned)ctx.code_tried, (unsigned)ctx.code_page_prot,
+                ctx.scratch_trap_fault ?
+                    "the target stops there with a fault, and no int3 is written" :
+                    "the int3 written there runs");
 
     /* A decoder needs an IDR first, so ask for one before reading. */
     intptr_t request_key = sl_resolve_in(ctx.target_pid, "libSceAvcap2.sprx", "sceAvcap2RequestKeyFrame");

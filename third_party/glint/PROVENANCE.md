@@ -56,27 +56,30 @@ files:
   much. `sl_inject_get_counts()` reports the ptrace requests, credential
   changes and polls made, and the CPU time of the parts of the sampled calls.
 - `inject.c` reads what does not change once, not for every call (local
-  modification): the protection of the scratch window when the payload first
-  calls the target through it, and the payload's own authid and caps. Every
-  call through the window still puts the protection and the credentials
-  back. A call whose credentials could not be given back makes the next call
-  refuse if it has not read the payload's own credentials yet, rather than
-  take the debugger's for them.
+  modification): the payload's own authid and caps. Every call puts the
+  credentials back. A call whose credentials could not be given back makes
+  the next call refuse if it has not read the payload's own credentials
+  yet, rather than take the debugger's for them.
 - `inject.c`, `inject.h`: the target returns from a call to an int3 in its
   own code where one is found (`find_code_trap()`; `code_trap` and
   `code_trap_none` in `sl_inject`), in the pages around the first function
   called. Every page is read; a byte is only taken from a page the kernel
   reports as mapped and not writable. When `probe_fn` is set before the
   first call (the capture sets the target's `getpid`), each byte found is
-  tried with a call of that function: a stop with `SIGSEGV` or `SIGBUS` at
-  the byte means the page cannot be run; the call is dropped, the target
-  resumes where it was without the signal and the next page is tried.
-  Without `probe_fn`, only a page the kernel reports as executable is used,
-  untried. Nothing is then written to the target but the return address on
-  its stack, and no page's protection is changed. Upstream writes an int3
-  into the scratch window and makes the window executable for each call;
-  that is the fallback when no such byte can be used, and `capture_ps5.c`
-  logs which of the two the calls use and what the search found.
+  tried with a call of that function: a stop at the byte means the page
+  cannot be run; the call is dropped, the target resumes where it was
+  without the signal and the next page is tried. Without `probe_fn`, only a
+  page the kernel reports as executable is used, untried. Nothing is then
+  written to the target but the return address on its stack.
+- `inject.c`: where no such byte can be used, the calls return to the
+  scratch window as in upstream, but the window is not made executable
+  (`scratch_trap_fault` in `sl_inject`): code cannot be run from it, so
+  the target stops at the return address with a fault, and that stop ends
+  the call. The first call through the window writes an int3 there, as
+  upstream does, and puts it back; if the int3 ran instead, one is written
+  for every call. No page's protection is changed by a call, which is
+  what upstream does for each: `capture_ps5.c` logs which of the two ways
+  the calls take and what the search found.
 - `capture_ps5.c` passes that expected duration for `ReadVideo`: how long the
   previous calls took, less a margin.
 - `capture_ps5.c` registers the capture thread at start and adds the CPU

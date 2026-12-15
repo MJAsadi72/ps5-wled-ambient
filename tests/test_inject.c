@@ -13,7 +13,10 @@
  * - how many kernel calls each kind of remote call makes;
  * - an int3 found in the target's code is used only after a call has returned
  *   to it, or where the kernel reports its page as executable; one that cannot
- *   be run leaves the target as it was and no signal reaches it.
+ *   be run leaves the target as it was and no signal reaches it;
+ * - a call through the borrowed window ends with a fault at the byte there,
+ *   as the window is not made executable: nothing runs there, no signal
+ *   reaches the target, and after the first such call no byte is written.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -195,9 +198,10 @@ static int prot_of(intptr_t addr, size_t len);
 static int can_exec(intptr_t addr);
 
 /* The function returns: its result, the picture it wrote, damage to registers
- * it does not own, and the return to the address on the stack. That must be
- * an int3 (0xCC) in a page the target can execute, as the processor would
- * decode it; the injector decides which. */
+ * it does not own, and the return to the address on the stack. Where that
+ * is a page the target can execute, it must be an int3 (0xCC), as the
+ * processor would decode it; where it is not, the instruction fetch there
+ * stops the target. The injector decides which. */
 static void return_from_call(void)
 {
     int64_t at = (int64_t)t.regs.r_rsp;
@@ -217,12 +221,15 @@ static void return_from_call(void)
     if (read_mem(at, &ret, sizeof(ret)) != 0) {
         t.regs.r_rip = 0;
         stop_target(SIGSEGV);
-    } else if (read_mem((intptr_t)ret, &op, 1) != 0) {
+    } else if (!can_exec((intptr_t)ret)) {
+        /* Code cannot be run from this address, or nothing is mapped there:
+         * the processor stops on the first instruction, before running
+         * anything. The call is over. */
         t.regs.r_rip = (int64_t)ret;
         stop_target(SIGSEGV);
-    } else if (!can_exec((intptr_t)ret)) {
-        /* Code cannot be run from this address: the processor stops on the
-         * first instruction, before running anything. */
+        t.in_call = 0;
+        return;
+    } else if (read_mem((intptr_t)ret, &op, 1) != 0) {
         t.regs.r_rip = (int64_t)ret;
         stop_target(SIGSEGV);
     } else if (op != 0xcc) {
@@ -912,54 +919,62 @@ int main(void)
 
     /* 10. A function in code that has no int3 near it: the pages around it
      * are read once, none is used, and the calls go through the scratch
-     * window as before: its trap byte is written and put back, and the window
-     * is made executable and put back. */
+     * window. Upstream makes the window executable for each call and writes
+     * an int3 into it; here the window is left as it is. It cannot be run,
+     * so the target stops at the return address with a fault, and that ends
+     * the call. The first call through the window writes the int3 all the
+     * same and puts it back; the calls after it write nothing there. */
     {
         sl_inject win;
-        int saved = k.prot;
         CHECK(sl_inject_begin("target", &win) == 0);
         c0 = take_counts();
         call_will_return(4, 0);
         CHECK(sl_inject_call_fast(&win, FN_PLAIN, args) == 4);
         CHECK(win.code_trap == 0 && win.code_trap_none == 1);
-        CHECK(win.prot_known == 1);
+        CHECK(win.scratch_trap_fault == 1);
         CHECK(memcmp(t.args, args, sizeof(args)) == 0 && t.started == 1);
         c = since(c0);
-        /* One protection read for each page around the function and one for
+        /* One protection read for each page around the function, none for
          * the window; a window to read the page that is executable, and one
-         * for the call. */
-        CHECK(c.calls == 1 && c.cred_sets == 8 && c.prot_sets == 2);
-        CHECK(c.prot_gets == 2 * SL_CODE_TRAP_PAGES && c.ptrace == 12);
+         * for the call. No change of protection. */
+        CHECK(c.calls == 1 && c.cred_sets == 8 && c.prot_sets == 0);
+        CHECK(c.prot_gets == 2 * SL_CODE_TRAP_PAGES - 1 && c.ptrace == 12);
         check_untouched(&win, "a call through the scratch window");
 
-        /* The protection cannot be put back: the call fails. The next call
-         * puts it back to the protection read when the payload first called
-         * through the window, which it still knows. */
-        k.fail_prot_at = 2;
-        k.n_prot = 0;
-        call_will_return(2, 0);
-        CHECK(sl_inject_call_fast(&win, FN_PLAIN, args) == SL_CALL_ERROR);
-        CHECK(k.prot == (PROT_READ | PROT_WRITE | PROT_EXEC));
-        k.fail_prot_at = 0;
-        call_will_return(3, 0);
-        CHECK(sl_inject_call_fast(&win, FN_PLAIN, args) == 3);
-        CHECK(k.prot == (PROT_READ | PROT_WRITE));
-        check_untouched(&win, "a call after the protection could not be put back");
-
-        /* A protection read that fails, as it could on the first call through
-         * the window: the call is not made, and the next one reads again. */
-        win.prot_known = 0;
-        k.prot = -1;
-        call_will_return(5, 0);
+        /* The same call again: eight ptrace requests, as the int3 in the
+         * window is no longer written. */
         c0 = take_counts();
-        CHECK(sl_inject_call_fast(&win, FN_PLAIN, args) == SL_CALL_ERROR);
-        CHECK(win.prot_known == 0);
-        CHECK(t.started == 0);
-        k.prot = saved;
+        call_will_return(5, 0);
         CHECK(sl_inject_call_fast(&win, FN_PLAIN, args) == 5);
-        CHECK(win.prot_known == 1);
+        c = since(c0);
+        CHECK(c.cred_sets == 4 && c.prot_sets == 0 && c.prot_gets == 0);
+        CHECK(c.ptrace == 8);
+        check_untouched(&win, "a second call through the scratch window");
         check_kernel_clean();
         sl_inject_end(&win);
+
+        /* 10d. A window that can be run all the same, as if the kernel did
+         * not stop an instruction fetch there: the int3 written for the first
+         * call runs, so one is written for each call, as upstream does. */
+        k.prot = PROT_READ | PROT_WRITE | PROT_EXEC;
+        sl_inject run;
+        CHECK(sl_inject_begin("target", &run) == 0);
+        c0 = take_counts();
+        call_will_return(7, 0);
+        CHECK(sl_inject_call_fast(&run, FN_PLAIN, args) == 7);
+        CHECK(run.scratch_trap_fault == 0);
+        c = since(c0);
+        CHECK(c.cred_sets == 8 && c.prot_sets == 0 && c.ptrace == 12);
+        call_will_return(8, 0);
+        c0 = take_counts();
+        CHECK(sl_inject_call_fast(&run, FN_PLAIN, args) == 8);
+        c = since(c0);
+        CHECK(c.cred_sets == 4 && c.prot_sets == 0 && c.ptrace == 11);
+        /* The protection of the window is what the kernel made of it here;
+         * the test expects the one the injector leaves. */
+        k.prot = PROT_READ | PROT_WRITE;
+        check_untouched(&run, "a call through a window that can be run");
+        sl_inject_end(&run);
 
         /* 10a. With a function to try an int3 with. The page of data below
          * FN_PLAIN's page holds a byte 0xCC and is not writable: it is read,
@@ -986,11 +1001,11 @@ int main(void)
         /* A window for each page tried, read or not: every page is tried
          * from here on, as the kernel does not report them all. Then one for
          * the call that tried the int3 and did not return, and one for the
-         * call through the scratch window: its two changes of protection are
-         * both made in it. The protection reads are one per page and one for
-         * the window. */
-        CHECK(c.calls == 2 && c.cred_sets == 4 * (2 * SL_CODE_TRAP_PAGES + 1) && c.prot_sets == 2);
-        CHECK(c.prot_gets == 2 * SL_CODE_TRAP_PAGES);
+         * call through the scratch window, which writes its int3 for the
+         * first call and changes no protection. The protection reads are one
+         * per page. */
+        CHECK(c.calls == 2 && c.cred_sets == 4 * (2 * SL_CODE_TRAP_PAGES + 1) && c.prot_sets == 0);
+        CHECK(c.prot_gets == 2 * SL_CODE_TRAP_PAGES - 1);
         check_untouched(&probe, "an int3 in a page that cannot be run");
         sl_inject_end(&probe);
 
@@ -1038,10 +1053,9 @@ int main(void)
         CHECK(probe.code_mapped == 0 && probe.code_exec == 0);
         c = since(c0);
         /* A window for every page tried (see step 10a) and one for the call
-         * through the scratch window; one protection read for each and one
-         * for the window. */
-        CHECK(c.calls == 1 && c.cred_sets == 4 * (2 * SL_CODE_TRAP_PAGES) && c.prot_sets == 2);
-        CHECK(c.prot_gets == 2 * SL_CODE_TRAP_PAGES);
+         * through the scratch window; one protection read for each page. */
+        CHECK(c.calls == 1 && c.cred_sets == 4 * (2 * SL_CODE_TRAP_PAGES) && c.prot_sets == 0);
+        CHECK(c.prot_gets == 2 * SL_CODE_TRAP_PAGES - 1);
         check_untouched(&probe, "a page the kernel reports as not mapped");
         sl_inject_end(&probe);
 
@@ -1080,11 +1094,11 @@ int main(void)
         CHECK(probe.code_trap == 0 && probe.code_trap_none == 1);
         CHECK(probe.code_trap_tested == -1);
         CHECK(t.nforwarded == 0 && t.nsignals == 0);
-        CHECK(probe.prot_known == 0);
+        CHECK(probe.scratch_trap_fault == 0);
         check_untouched(&probe, "a call that ended at an int3 that cannot be run");
         call_will_return(9, 0);
         CHECK(sl_inject_call_fast(&probe, FN_PLAIN, args) == 9);
-        CHECK(probe.prot_known == 1);
+        CHECK(probe.scratch_trap_fault == 1);
         check_untouched(&probe, "the call after one that ended at an int3 that cannot be run");
         sl_inject_end(&probe);
         g_regions[REGION_DATA].prot = PROT_READ;

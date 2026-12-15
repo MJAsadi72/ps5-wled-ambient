@@ -52,31 +52,32 @@
   of the capture thread, with the part spent in the kernel for each thread.
 - Lower CPU load in the capture thread: a remote call into the encoder
   process makes fewer system calls, which was nearly all of that thread's
-  time. The protection of the borrowed page and the payload's own
-  credentials are read from the kernel once, not for every call; a call that
-  returns at once (the key picture request, an audio read) opens one
-  credential window instead of two; and the picture is copied out inside the
-  `ReadVideo` call instead of through a window of its own. In the host test
-  of the injector, a video frame (key picture request, picture with its
-  copy, one audio read) now changes the credentials 16 times and the page
-  protection 6 times, and reads neither from the kernel again. While the
-  target runs a call that is expected to return at once, the payload's
-  credentials stay raised for at most 50 ms; a call that takes longer is
-  handled like any other.
-- Lower CPU load in the capture thread: the target no longer returns to an
-  `int3` written into a borrowed page, which had to be made executable for
-  every call and put back. It returns to an `int3` that already exists in
-  its own code, so a call writes nothing to the target but the return
-  address on its stack and changes no page protection. In the host test of
-  the injector, a video frame now makes 25 ptrace requests instead of 34
-  and no change of page protection; on the console a change of protection
-  cost about 57 us against 15 us for a ptrace request. The `int3` is looked
-  for once, in the pages around the first function called, and each one
-  found is tried with a call of the target's `getpid` before the calls rely
-  on it; a page the kernel reports as writable is never used. If none can
-  be used, the calls go through the borrowed page as before. A line at
-  startup in the injector's own log (`/data/glint/capture.log`) says which
-  of the two is in use and what the search found.
+  time. The payload's own credentials are read from the kernel once, not
+  for every call; a call that returns at once (the key picture request, an
+  audio read) opens one credential window instead of two; and the picture
+  is copied out inside the `ReadVideo` call instead of through a window of
+  its own. In the host test of the injector, a video frame (key picture
+  request, picture with its copy, one audio read) now changes the
+  credentials 16 times and the page protection not at all, and reads
+  neither from the kernel again. While the target runs a call that is
+  expected to return at once, the payload's credentials stay raised for at
+  most 50 ms; a call that takes longer is handled like any other.
+- Lower CPU load in the capture thread: a remote call no longer makes the
+  borrowed page executable, which upstream did for every call and put
+  back after it. On the console a change of protection cost about 57 us
+  against 15 us for a ptrace request. Where the encoder's code holds an
+  `int3` near the first function called, the target returns to it, and a
+  call writes nothing to the target but the return address on its stack.
+  The `int3` is looked for once, and each one found is tried with a call
+  of the target's `getpid` before the calls rely on it; a page the kernel
+  reports as writable is never used. If none can be used, the target
+  returns to the borrowed page all the same, without the page being made
+  executable: code cannot be run from it, so the target stops at the
+  return address with a fault, which ends the call as an `int3` would.
+  In the host test of the injector, a video frame now makes 25 ptrace
+  requests instead of 34 and no change of page protection. A line at
+  startup in the injector's own log (`/data/glint/capture.log`) says
+  which of the two ways the calls take and what the search found.
 - The encoder's audio is read once after a frame instead of until its queue
   is empty, which cost a second remote call for almost every frame. The
   queue is still read until it is empty when it may have fallen behind.
