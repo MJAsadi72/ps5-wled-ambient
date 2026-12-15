@@ -188,8 +188,8 @@ static void put64(uint8_t *p, size_t off, uint64_t value)
 #define SL_VP_OFF_SIZE           0x08  /* u32: total block size (= SL_VP_SIZE) */
 #define SL_VP_OFF_HEADER         0x10  /* u32: fixed header value 0x28 */
 #define SL_VP_OFF_USAGE          0x1c  /* u32: usage class, 2 = encode */
-#define SL_VP_OFF_FPS_MODE       0x20  /* u32: profile FPS selector */
-#define SL_VP_OFF_FPS_FLAG       0x24  /* u32: fixed 1 */
+#define SL_VP_OFF_RES_CLASS      0x20  /* u32: resolution class, see SL_RES_* */
+#define SL_VP_OFF_FPS_MODE       0x24  /* u32: cadence selector, 1 = 60 Hz */
 #define SL_VP_OFF_FEATURE        0x30  /* u32: capture feature id */
 #define SL_VP_OFF_RATE           0xb8  /* rate-control sub-block */
 #define SL_VP_OFF_FORMAT         0x1e8 /* format sub-block */
@@ -201,8 +201,20 @@ static void put64(uint8_t *p, size_t off, uint64_t value)
 #define SL_VP_OFF_ENABLE_FLAG    0x2b4 /* u32: fixed 1 */
 #define SL_VP_OFF_FLAG_BYTE      0x2bc /* u8: fixed 1 */
 
+/*
+ * Resolution classes of the OpenVideo request. This field picks the size of
+ * the pictures the encoder delivers; the width and height in the request do
+ * not. With class 4 (1920 wide) it delivers 1080p even when the request says
+ * 1280x720, which is what happened before 720p was given its own class.
+ * The same field is at this offset in PBS-Payload and ps5-web-stream, which
+ * read it from the console's own SceRemotePlay and AvCaptureManager.
+ */
+#define SL_RES_720   3u
+#define SL_RES_1080  4u
+#define SL_RES_1440  5u   /* only on firmware 6.02 and later */
+
 static void build_video_params(uint8_t *p, uint32_t feature, uint32_t width, uint32_t resolution,
-                               uint32_t fps_mode, uint32_t video_out_mode,
+                               uint32_t res_class, uint32_t video_out_mode,
                                uint32_t bitrate, uint32_t minqp)
 {
     memset(p, 0, SL_VP_SIZE);
@@ -210,8 +222,8 @@ static void build_video_params(uint8_t *p, uint32_t feature, uint32_t width, uin
     put32(p, SL_VP_OFF_SIZE,     SL_VP_SIZE);
     put32(p, SL_VP_OFF_HEADER,   0x28);
     put32(p, SL_VP_OFF_USAGE,    2);
-    put32(p, SL_VP_OFF_FPS_MODE, fps_mode);
-    put32(p, SL_VP_OFF_FPS_FLAG, 1);
+    put32(p, SL_VP_OFF_RES_CLASS, res_class);
+    put32(p, SL_VP_OFF_FPS_MODE, 1);
     put32(p, SL_VP_OFF_FEATURE,  feature);
 
     /* Rate-control sub-block. */
@@ -281,20 +293,22 @@ static int find_headers(const uint8_t *buffer, size_t len,
 }
 
 /*
- * Height -> capture profile. 1440p is experimental: OpenVideo may return
- * SL_SCE_OPEN_VIDEO_UNSUPPORTED on some firmware; unsupported results are retried
- * with the next candidate (including 1080p fallback on startup).
+ * Height -> capture profile. The encoder is asked for the height through the
+ * resolution class; width and height go into the request as well. 1440p is
+ * experimental: OpenVideo may return SL_SCE_OPEN_VIDEO_UNSUPPORTED on some
+ * firmware; unsupported results are retried with the next candidate
+ * (including 1080p fallback on startup).
  */
 struct profile_map {
     uint16_t height;
-    uint32_t id, feature, width, resolution, fps_mode;
+    uint32_t id, feature, width, resolution, res_class;
 };
 static const struct profile_map g_profiles[] = {
-    { 1080, 12, 12, 0x780, 0x438, 4 },
-    { 720, 12, 12, 0x500, 0x2d0, 4 },
-    { 1080, 11, 11, 0x780, 0x438, 4 },
-    { 720, 11, 11, 0x500, 0x2d0, 4 },
-    { 1440, 12, 12, 0xa00, 0x5a0, 4 },
+    { 1080, 12, 12, 0x780, 0x438, SL_RES_1080 },
+    { 720, 12, 12, 0x500, 0x2d0, SL_RES_720 },
+    { 1080, 11, 11, 0x780, 0x438, SL_RES_1080 },
+    { 720, 11, 11, 0x500, 0x2d0, SL_RES_720 },
+    { 1440, 12, 12, 0xa00, 0x5a0, SL_RES_1440 },
 };
 
 static const struct profile_map *find_profile(uint16_t height)
@@ -581,10 +595,10 @@ static void capture_session(void)
 
         uint8_t params[SL_VP_SIZE];
         build_video_params(params, attempts[i]->feature, attempts[i]->width, attempts[i]->resolution,
-                           attempts[i]->fps_mode, video_mode, sl_opts.bitrate, sl_opts.minqp);
-        cap_log("OpenVideo params feature=%u %ux%u fps-mode=%u video-out-mode=0x%x\n",
+                           attempts[i]->res_class, video_mode, sl_opts.bitrate, sl_opts.minqp);
+        cap_log("OpenVideo params feature=%u %ux%u resolution-class=%u video-out-mode=0x%x\n",
                 attempts[i]->feature, attempts[i]->width, attempts[i]->resolution,
-                attempts[i]->fps_mode, video_mode);
+                attempts[i]->res_class, video_mode);
         if (sl_inject_write_at(&ctx, params_at, params, sizeof(params)) != 0) goto attempt_failed;
 
         uint64_t open_args[6] = { (uint64_t)params_at, (uint64_t)handle_at };
@@ -711,8 +725,15 @@ attempt_failed:
     /* Header blob lands at scratch+0x2000; a 0x1a8-byte read covers it. */
     intptr_t headers_at = ctx.scratch + 0x2000;
     uint8_t headers[0x1a8];
-    /* The encoder fills the blob asynchronously: retry until the SPS is complete (28 bytes, type 7). */
+    /* The encoder fills the blob asynchronously. Its 1080p SPS is 28 bytes
+     * and starts with a type-7 header, and the blob can hold another SPS
+     * for a moment before that one arrives (29 bytes on the console this
+     * was seen on). So a 28-byte SPS is used at once. At another height the
+     * SPS may have another length; such a blob is only used once two reads
+     * in a row gave the same bytes. */
     int stale_sps = 0;
+    uint8_t prev_sps[128];
+    uint32_t prev_len = 0;
     for (int attempt = 0; attempt < 10; attempt++) {
         uint64_t nonvcl_args[6] = { session, (uint64_t)headers_at };
         rc = sl_inject_call_fast(&ctx, nonvcl, nonvcl_args);
@@ -721,12 +742,20 @@ attempt_failed:
         if (sl_inject_read_at(&ctx, headers_at, headers, sizeof(headers)) != 0) continue;
         uint32_t l = 0;
         memcpy(&l, headers + 0x10, 4);
+        int complete = l > 4 && l <= 128 && (headers[0x18] & 0x1f) == 7;
+        int same = complete && l == prev_len && memcmp(headers + 0x18, prev_sps, l) == 0;
+        if (complete) {
+            memcpy(prev_sps, headers + 0x18, l);
+            prev_len = l;
+        } else {
+            prev_len = 0;
+        }
         /* After a resolution change the blob can still hold the previous height's SPS. */
         int height_changed = g_height_current != 0 && g_height_current != chosen_height;
         stale_sps = height_changed && l == g_last_sps_len && l > 0 &&
                     memcmp(headers + 0x18, g_last_sps, l) == 0;
-        if (l == 28 && (headers[0x18] & 0x1f) == 7 && !stale_sps) break;
-        cap_log("header blob not ready (sps_len=%u stale=%d); retrying\n", l, stale_sps);
+        if (complete && !stale_sps && (l == 28 || same)) break;
+        cap_log("waiting for the encoder's SPS (blob holds %u bytes, stale=%d)\n", l, stale_sps);
         sl_sleep_ms(100);
     }
     if (stale_sps) cap_log("warning: SPS still from the previous height after retries\n");
@@ -1058,17 +1087,17 @@ static void *capture_main(void *arg)
     }
 
     /* 1080p, tried twice. */
-    typedef struct { uint32_t feature, resolution, fps_mode, width, height; } Attempt;
+    typedef struct { uint32_t feature, resolution, res_class, width, height; } Attempt;
     Attempt attempts[] = {
-        { 12, 0x438, 4, 1920, 1080 },
-        { 12, 0x438, 4, 1920, 1080 },
+        { 12, 0x438, SL_RES_1080, 1920, 1080 },
+        { 12, 0x438, SL_RES_1080, 1920, 1080 },
     };
 
     uint8_t params[0x2e0];
     uint32_t handle = 0;
     for (unsigned i = 0; i < sizeof(attempts) / sizeof(attempts[0]); i++) {
         build_video_params(params, attempts[i].feature, attempts[i].width, attempts[i].resolution,
-                           attempts[i].fps_mode, 0x10, sl_opts.bitrate, sl_opts.minqp);
+                           attempts[i].res_class, 0x10, sl_opts.bitrate, sl_opts.minqp);
         cap_log("OpenVideo try feature=%u res=0x%x %ux%u\n",
                 attempts[i].feature, attempts[i].resolution,
                 attempts[i].width, attempts[i].height);

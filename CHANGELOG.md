@@ -28,7 +28,19 @@
   edge colours at 720p. An existing `config.ini` keeps the value it has.
   README gains a "Lower CPU load" section for `capture_bitrate`, `sample_hz`
   and `capture_audio_drain`.
+- Lower CPU load on bright scenes: the encoder is held to a quantiser of at
+  least 34 (`minqp` in `src/capture_glint.c`; 18 was Glint's value and 35 is
+  what the console's own Remote Play asks for). Decode time follows the size of
+  a key picture, and bright, detailed scenes make large ones. In a host test
+  (x264, three photographs) key pictures were a quarter to a tenth of their
+  size at 18 and decoded 1.1 to 1.5 times faster than at 30, with the mean
+  colour of LED-sized boxes within 0.82 of 255 levels of the 18 pictures.
 - Lower CPU load per decode: FFmpeg for the PS5 is built with x86 assembly,
   7–17 % faster on three photographs in a host test with the console
   toolchain's compiler version. The build machine needs `nasm`.
   `make deps` rebuilds FFmpeg when `scripts/build-ffmpeg.sh` changes.
+- `capture_height=720` now asks the encoder for 720p. The OpenVideo request
+  carries the resolution class of the configured height (3 for 720p, 4 for
+  1080p), the field that selects the picture size in the request records of
+  PBS-Payload and ps5-web-stream. Every profile asked for the 1080p class
+  before, so the encoder delivered 1080p pictures for a 720p setting.

@@ -34,7 +34,16 @@ sl_options sl_opts = {
     .height = 720,
     .fps = 60,
     .bitrate = 4000000u,
-    .minqp = 18,
+    /*
+     * Lower limit for the encoder's quantiser (51 is the upper one). Decode
+     * time follows the size of a key picture, and bright, detailed scenes
+     * make large ones. 18 is Glint's value, for full-quality video; the
+     * console's own Remote Play asks for 35. In a host test (x264, three
+     * photographs) key pictures at 34 were a quarter to a tenth of their
+     * size at 18 and decoded 1.1 to 1.5 times faster than at 30, while the
+     * mean colour of LED-sized boxes moved by at most 0.82 of 255 levels.
+     */
+    .minqp = 34,
     .audio = 1,   /* the backend always opens the audio companion; we drop it */
     .audio_drain = 1,
 };

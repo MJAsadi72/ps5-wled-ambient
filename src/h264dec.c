@@ -33,11 +33,13 @@ h264dec *h264dec_open(int threads)
 
     d->ctx->thread_count = threads > 0 ? threads : 1;
 #ifdef WA_PS5
+    /* One thread: slice threads would spread the same work over more cores
+     * instead of making it smaller. */
     if (d->ctx->thread_count > 1)
         d->ctx->thread_count = 1;
-    /* Half-res decode is enough for perimeter color averaging. */
-    d->ctx->lowres = 1;
 #endif
+    /* No lowres: this H.264 decoder does not offer it (libavcodec clamps the
+     * request to 0), so every key picture is decoded in full. */
     /* Slice threads only: frame threading would hold pictures back. */
     d->ctx->thread_type = FF_THREAD_SLICE;
     d->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;

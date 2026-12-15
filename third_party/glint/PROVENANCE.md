@@ -33,7 +33,11 @@ files:
 - `capture_ps5.c`: adds 720p and 1440p (experimental) capture profiles next to
   Glint's 1080p, tries several OpenVideo configurations at startup with a 1080p
   fallback, and resets capture state in `sl_capture_start()` / `sl_capture_stop()`
-  so capture can be stopped and started again. It also counts frames, audio
+  so capture can be stopped and started again. Each profile puts the
+  resolution class of its height into the OpenVideo request (3 for 720p, 4
+  for 1080p, 5 for 1440p), the field PBS-Payload and ps5-web-stream use to
+  select the picture size. Glint's request has the fixed value 4 there, which
+  asks for 1080p. It also counts frames, audio
   drains and `ReadVideo` wait times for `sl_capture_get_counts()`, drains the
   audio every `sl_opts.audio_drain` video frames instead of after each one, and
   with `SL_AMBIENT` defined no longer copies the PCM out of the target process.

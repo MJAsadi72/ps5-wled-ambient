@@ -77,7 +77,8 @@ static void *run(void *arg)
         return NULL;
     }
 
-    sl_server_start(0, sl_opts.bitrate, 1080, 60, data + nals[sps].off, nals[sps].len,
+    /* Like the real injector, report the configured height: the pictures may differ. */
+    sl_server_start(0, sl_opts.bitrate, sl_opts.height, 60, data + nals[sps].off, nals[sps].len,
                     data + nals[pps].off, nals[pps].len);
 
     uint8_t *out = malloc(len + 64);

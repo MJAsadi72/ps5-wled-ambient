@@ -81,7 +81,8 @@ Three `[capture]` settings trade quality for CPU. Change one at a time and compa
 
 The encoder takes its bitrate once per boot, so reboot after changing `capture_bitrate`. For `capture_audio_drain`, whether the encoder keeps running with fewer reads can only be seen on a console: go up one step at a time (1 → 4 → 16 → 0), reboot between steps, and stay at the last step where capture kept working.
 
-One thing is set in the build, not in the config: FFmpeg is built with x86 assembly, which makes each decode 7–17 % faster.
+Two things are set in the build, not in the config: the encoder is held to a quantiser of at least 34 (`minqp` in `src/capture_glint.c`; 18 is Glint's value and 35 is what the console's own Remote Play asks for), which keeps key pictures small on bright scenes.
+
 
 ## Limits
 
