@@ -63,6 +63,16 @@
   target runs a call that is expected to return at once, the payload's
   credentials stay raised for at most 50 ms; a call that takes longer is
   handled like any other.
+- Lower CPU load in the capture thread: the target no longer returns to an
+  `int3` written into a borrowed page, which had to be made executable for
+  every call and put back. It returns to an `int3` that already exists in
+  its own code, so a call writes nothing to the target but the return
+  address on its stack and changes no page protection. In the host test of
+  the injector, a video frame now makes 25 ptrace requests instead of 34
+  and no change of page protection; on the console a change of protection
+  cost about 57 us against 15 us for a ptrace request. If the encoder's code
+  has no such byte near the functions called, the calls use the borrowed
+  page as before, and `log.txt` says which of the two is in use.
 - The encoder's audio is read once after a frame instead of until its queue
   is empty, which cost a second remote call for almost every frame. The
   queue is still read until it is empty when it may have fallen behind.

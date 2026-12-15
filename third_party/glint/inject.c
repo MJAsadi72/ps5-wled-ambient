@@ -507,11 +507,72 @@ static int64_t now_ms(void)
  * block may stay open while the target runs it (local addition). */
 #define SL_FAST_WINDOW_MS 50
 
+/* How many pages on each side of a function's page are searched for an int3
+ * in the target's code (local addition). */
+#define SL_CODE_TRAP_PAGES 15
+
+/* Page read while looking for an int3 in the target's code. Only the capture
+ * thread calls find_code_trap(). */
+static uint8_t g_code_page[0x1000];
+
 /*
- * Remote call. Writes an int3 at scratch+0xf00,
- * points the target's return address at it, runs fn, and waits for the trap.
- * Afterwards restores the trap byte, return slot, registers, optional FP state
- * and page protection.
+ * Find an int3 (0xCC) in the target's own code, near `fn` (local addition).
+ *
+ * A remote call ends with the target returning to an int3, which traps.
+ * Upstream writes that int3 into the scratch window and makes the window
+ * executable for the call. That takes two changes of the page's protection
+ * and three transfers of the trap byte per call: after the credentials, the
+ * most expensive part of a call (measured on the console: about 57 us for a
+ * change of protection against 15 us for a ptrace request).
+ *
+ * A byte 0xCC in a page of the target's code traps just the same when the
+ * target returns to it: the return jumps to that byte, and 0xCC is int3
+ * wherever it lies in an instruction. Nothing is written to the code and no
+ * protection is changed; the return address on the stack remains the only
+ * write into the target.
+ *
+ * The pages searched are those around the function that is about to be
+ * called. That is library code, which does not change while the payload
+ * runs. A page is only used if the kernel reports it as executable. If no
+ * such byte is found, the calls of this payload use the scratch window as
+ * before.
+ */
+static void find_code_trap(sl_inject *ctx, intptr_t fn)
+{
+    ctx->code_trap_none = 1;
+    intptr_t base = fn & ~(intptr_t)0xfff;
+    for (int d = 0; d < SL_CODE_TRAP_PAGES; d++) {
+        for (int dir = 0; dir < 2; dir++) {
+            if (d == 0 && dir == 1) break;
+            intptr_t a = base + (dir ? (intptr_t)d : -(intptr_t)d) * 0x1000;
+            int prot = kernel_get_vmem_protection(ctx->target_pid, a, sizeof(g_code_page));
+            if (prot < 0 || !(prot & PROT_EXEC)) continue;
+            struct ptrace_io_desc io = {
+                .piod_op = PIOD_READ_D,
+                .piod_offs = (void *)a,
+                .piod_addr = g_code_page,
+                .piod_len = sizeof(g_code_page),
+            };
+            if (inj_ptrace(PT_IO, tracee(ctx), &io, 0) != 0 || io.piod_len != sizeof(g_code_page))
+                continue;
+            const uint8_t *hit = memchr(g_code_page, 0xcc, sizeof(g_code_page));
+            if (hit) {
+                ctx->code_trap = a + (hit - g_code_page);
+                ctx->code_trap_none = 0;
+                return;
+            }
+        }
+    }
+}
+
+/*
+ * Remote call. The target returns to an int3 after running fn: one in its
+ * own code where find_code_trap() found one, otherwise one written at
+ * scratch+0xf00, for which the scratch window is made executable for the
+ * call. It points the target's return address at the int3, runs fn, and
+ * waits for the trap. Afterwards restores the return slot, registers,
+ * optional FP state and, for the scratch window, the trap byte and the page
+ * protection.
  *
  * The ptrace requests run inside credential windows (see sl_cred): one for
  * the setup and one for the teardown.
@@ -559,18 +620,24 @@ static int64_t call_remote(sl_inject *ctx, intptr_t fn, const uint64_t args[6], 
 
     pid_t pid = ctx->target_pid;
     pid_t tid = tracee(ctx);
-    intptr_t trap = ctx->scratch + SL_SCRATCH_TRAP_OFF;
+    /* Where the call returns to: an int3 in the target's code if one was
+     * found (find_code_trap, looked for once), else one in the scratch
+     * window, which is made executable for the call. */
+    if (!ctx->code_trap && !ctx->code_trap_none) find_code_trap(ctx, fn);
+    int in_code = ctx->code_trap != 0;
+    intptr_t trap = in_code ? ctx->code_trap : ctx->scratch + SL_SCRATCH_TRAP_OFF;
     intptr_t region = trap & ~(intptr_t)(SL_SCRATCH_REGION - 1);
 
     /* The protection of the scratch window: read when the payload first
      * calls the target through it, and put back after every such call. */
-    if (!ctx->prot_known) {
+    int prot = 0;
+    if (!in_code && !ctx->prot_known) {
         timing_mark(&g_cpu_prot);
         ctx->prot = kernel_get_vmem_protection(pid, region, SL_SCRATCH_REGION);
         if (ctx->prot < 0) goto done;
         ctx->prot_known = 1;
     }
-    int prot = ctx->prot;
+    if (!in_code) prot = ctx->prot;
 
     sl_cred cred;
     if (cred_load(&cred) != 0) goto done;
@@ -609,17 +676,17 @@ static int64_t call_remote(sl_inject *ctx, intptr_t fn, const uint64_t args[6], 
         setup = io_xfer(PIOD_READ_D, pid, call_sp, &old_word, sizeof(old_word)) == 0;
     }
 
-    if (setup) {
+    if (setup && !in_code) {
         timing_mark(&g_cpu_prot);
         prot_raised = kernel_set_vmem_protection(pid, region, SL_SCRATCH_REGION, prot | PROT_EXEC) == 0;
         setup = prot_raised;
     }
 
-    if (setup) {
+    if (setup && !in_code) {
         ctx->stage = "write-trap";
         setup = io_xfer(PIOD_READ_D, pid, trap, &old_trap_byte, 1) == 0;
     }
-    if (setup) {
+    if (setup && !in_code) {
         trap_written = 1;
         setup = io_xfer(PIOD_WRITE_D, pid, trap, &int3, 1) == 0;
     }
@@ -769,9 +836,11 @@ static int64_t call_remote(sl_inject *ctx, intptr_t fn, const uint64_t args[6], 
     }
 
     ctx->stage = "restore-protection";
-    timing_mark(&g_cpu_prot);
-    int prot_ok = !prot_raised ||
-                  kernel_set_vmem_protection(pid, region, SL_SCRATCH_REGION, prot) == 0;
+    int prot_ok = 1;
+    if (prot_raised) {
+        timing_mark(&g_cpu_prot);
+        prot_ok = kernel_set_vmem_protection(pid, region, SL_SCRATCH_REGION, prot) == 0;
+    }
 
     ctx->stage = "complete";
     if (!window_ok || !regs_ok || !fp_ok || !prot_ok) result = SL_CALL_ERROR;

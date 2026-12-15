@@ -26,6 +26,13 @@ typedef struct sl_inject {
     /* Local additions, see inj_call_wait(). */
     int      prot;           /* protection of the scratch window when the payload attached */
     int      prot_known;     /* `prot` has been read */
+    /* Local addition: an int3 in the target's own code that calls return to
+     * (find_code_trap() in inject.c), so that no page's protection needs to
+     * be changed for a call. 0 until looked for; code_trap_none is set when
+     * none was found near the first function called, and the calls use the
+     * scratch window as before. */
+    intptr_t code_trap;
+    int      code_trap_none;
     /* Memory to copy out of the target after the next call, while the
      * call's last credential window is still open: from copy_src to
      * copy_dst, if the call returns more than 0 and at most copy_cap bytes.

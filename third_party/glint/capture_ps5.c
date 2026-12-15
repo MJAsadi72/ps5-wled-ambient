@@ -786,6 +786,16 @@ attempt_failed:
             (unsigned long long)read_video);
     if (!frame_buf || !read_video) goto done;
 
+    /* Which int3 the target returns to after a call (find_code_trap() in
+     * inject.c): one in its own code, or one written into the borrowed
+     * window, which is made executable for each call. */
+    if (ctx.code_trap)
+        cap_log("remote calls return to an int3 in the target's code at 0x%llx\n",
+                (unsigned long long)ctx.code_trap);
+    else if (ctx.code_trap_none)
+        cap_log("no int3 in the target's code near 0x%llx: calls use the scratch window, "
+                "made executable for each call\n", (unsigned long long)malloc_fn);
+
     /* A decoder needs an IDR first, so ask for one before reading. */
     intptr_t request_key = sl_resolve_in(ctx.target_pid, "libSceAvcap2.sprx", "sceAvcap2RequestKeyFrame");
     if (request_key) {

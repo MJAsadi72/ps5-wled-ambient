@@ -66,13 +66,16 @@ static int failures;
 
 #define SCRATCH      0x2000000000LL   /* the 16 KB window the payload borrows */
 #define CODE_RIP     0x2000004123LL   /* where the target was stopped: one page above */
-#define FN           0x1800000000LL   /* the function the target is asked to run */
+#define FN           0x1800000000LL   /* a library function the target is asked to run */
+#define FN_PLAIN     0x3000000000LL   /* another one, in code that has no int3 around */
 #define FRAME        0x2100000000LL   /* the encoder's buffer in the target */
 #define STACK        0x7f0000000000LL
 #define STACK_TOP    (STACK + 0x8000)
 #define TRAP         (SCRATCH + 0xf00)
+#define FN_INT3      ((FN & ~0xfffLL) + 0x2b)   /* a byte 0xCC inside FN's page */
 
 static uint8_t g_scratch[0x4000], g_frame[0x100000], g_stack[0x10000], g_code[0x1000];
+static uint8_t g_fn_code[0x1000], g_plain_code[0x1000], g_data_trap[0x1000];
 
 static struct {
     intptr_t base;
@@ -84,7 +87,18 @@ static struct {
     { FRAME,                 sizeof(g_frame),   g_frame,   PROT_READ | PROT_WRITE },
     { STACK,                 sizeof(g_stack),   g_stack,   PROT_READ | PROT_WRITE },
     { CODE_RIP & ~0xfffLL,   sizeof(g_code),    g_code,    PROT_READ | PROT_EXEC },
+    { FN & ~0xfffLL,         sizeof(g_fn_code), g_fn_code, PROT_READ | PROT_EXEC },
+    { FN_PLAIN & ~0xfffLL,   sizeof(g_plain_code), g_plain_code, PROT_READ | PROT_EXEC },
+    /* A page of data with a byte 0xCC, right below FN_PLAIN's page: returning
+     * there would be a jump into data. */
+    { (FN_PLAIN & ~0xfffLL) - 0x1000, sizeof(g_data_trap), g_data_trap, PROT_READ | PROT_WRITE },
 };
+
+/* Whether the target is set running one of the functions. */
+static int is_fn(int64_t rip)
+{
+    return rip == (int64_t)FN || rip == (int64_t)FN_PLAIN;
+}
 
 /* The kernel, as far as the injector sees it. */
 static struct {
@@ -170,13 +184,17 @@ static void stop_target(int sig)
     t.sig = sig;
 }
 
+static int prot_of(intptr_t addr, size_t len);
+
 /* The function returns: its result, the picture it wrote, damage to registers
- * it does not own, and the return to the address on the stack, which must be
- * the trap. */
+ * it does not own, and the return to the address on the stack. That must be
+ * an int3 (0xCC) in a page the target can execute, as the processor would
+ * decode it; the injector decides which. */
 static void return_from_call(void)
 {
     int64_t at = (int64_t)t.regs.r_rsp;
     uint64_t ret = 0;
+    uint8_t op = 0;
 
     t.regs.r_rax = (uint64_t)t.result;
     for (int64_t i = 0; i < t.result && i < (int64_t)sizeof(g_frame); i++)
@@ -191,20 +209,19 @@ static void return_from_call(void)
     if (read_mem(at, &ret, sizeof(ret)) != 0) {
         t.regs.r_rip = 0;
         stop_target(SIGSEGV);
-    } else if (ret != (uint64_t)TRAP) {
+    } else if (read_mem((intptr_t)ret, &op, 1) != 0 || !(prot_of((intptr_t)ret, 1) & PROT_EXEC)) {
         t.regs.r_rip = (int64_t)ret;
         stop_target(SIGSEGV);
-    } else if (!(k.prot & PROT_EXEC)) {
-        t.regs.r_rip = (int64_t)TRAP;
-        stop_target(SIGSEGV);
-    } else if (g_scratch[0xf00] != 0xcc) {
-        t.regs.r_rip = (int64_t)TRAP + 1;
-        stop_target(SIGILL);
+    } else if (op != 0xcc) {
+        /* Some other instruction: the target would run on into code the
+         * model does not have. It never stops, as far as the injector can
+         * see. */
+        t.regs.r_rip = (int64_t)ret;
     } else {
-        t.regs.r_rip = (int64_t)TRAP + 1;
+        t.regs.r_rip = (int64_t)ret + 1;
         stop_target(SIGTRAP);
     }
-    t.in_call = 0;
+    t.in_call = op == 0xcc ? 0 : 1;
 }
 
 /* What happened in the target by now. The clock only moves while the
@@ -266,7 +283,7 @@ static long fake_syscall(long number, ...)
             errno = EBUSY;
             return -1;
         }
-        if (!t.in_call && t.regs.r_rip == (int64_t)FN) {
+        if (!t.in_call && is_fn(t.regs.r_rip)) {
             /* A call starts. */
             uint64_t args[6] = { t.regs.r_rdi, t.regs.r_rsi, t.regs.r_rdx, t.regs.r_rcx, t.regs.r_r8, t.regs.r_r9 };
             memcpy(t.args, args, sizeof(args));
@@ -542,6 +559,12 @@ static void reset_model(void)
     memset(g_scratch, 0, sizeof(g_scratch));
     memset(g_frame, 0, sizeof(g_frame));
     memset(g_stack, 0, sizeof(g_stack));
+    /* Code: nops, with one byte 0xCC in FN's page and none around FN_PLAIN. */
+    memset(g_fn_code, 0x90, sizeof(g_fn_code));
+    g_fn_code[FN_INT3 - (FN & ~0xfffLL)] = 0xcc;
+    memset(g_plain_code, 0x90, sizeof(g_plain_code));
+    memset(g_data_trap, 0, sizeof(g_data_trap));
+    g_data_trap[0x10] = 0xcc;
     k.authid = OWN_AUTHID;
     for (int i = 0; i < 16; i++)
         g_own_caps[i] = (uint8_t)(0x10 + i);
@@ -646,28 +669,34 @@ int main(void)
     g_orig_regs = t.regs;
     g_orig_fp = t.fp;
 
-    /* 1. A call that returns at once, as for a key picture or for audio. */
+    /* 1. A call that returns at once, as for a key picture or for audio. The
+     * target returns to the 0xCC byte in the function's own page, so the
+     * borrowed window is not made executable and no trap byte is written. */
     call_will_return(8192, 0);
     c0 = take_counts();
     CHECK(sl_inject_call_fast(&ctx, FN, args) == 8192);
     CHECK(memcmp(t.args, args, sizeof(args)) == 0);
     CHECK(t.started == 1);
+    CHECK(ctx.code_trap == FN_INT3);
     check_untouched(&ctx, "a call that returns at once");
     c = since(c0);
-    /* One window for the whole call: credentials raised once and given back
-     * once, which is four kernel writes. The window's protection is changed
-     * for the call and put back, and read once here. */
-    CHECK(c.calls == 1 && c.cred_sets == 4 && c.prot_sets == 2);
+    /* The page of the function was read once, in a window of its own. Then
+     * one window for the whole call: credentials raised once and given back
+     * once, which is four kernel writes. */
+    CHECK(c.calls == 1 && c.cred_sets == 8 && c.prot_sets == 0);
     CHECK(c.prot_gets == 1 && c.cred_reads == 0);
     CHECK(t.raised_while_running == 1 && t.raised_when_returned == 1);
 
-    /* The same call again reads nothing more from the kernel. */
+    /* The same call again reads nothing more from the kernel and makes eight
+     * ptrace requests: the registers twice read and twice set, the stack word
+     * read once and written twice, and the continue. */
     call_will_return(8192, 0);
     c0 = take_counts();
     CHECK(sl_inject_call_fast(&ctx, FN, args) == 8192);
     check_untouched(&ctx, "a second call that returns at once");
     c = since(c0);
-    CHECK(c.cred_sets == 4 && c.prot_sets == 2 && c.prot_gets == 0 && c.cred_reads == 0);
+    CHECK(c.cred_sets == 4 && c.prot_sets == 0 && c.prot_gets == 0 && c.cred_reads == 0);
+    CHECK(c.ptrace == 8);
 
     /* 2. A call that may block, as for a picture, with its floating-point
      * registers saved and the picture copied out by the call. */
@@ -682,8 +711,10 @@ int main(void)
     check_untouched(&ctx, "a call that may block");
     c = since(c0);
     /* A window for the setup, closed before the target runs, and one for the
-     * result. */
-    CHECK(c.cred_sets == 8 && c.prot_sets == 2 && c.prot_gets == 0);
+     * result. With the floating-point registers and the copy, eleven ptrace
+     * requests. */
+    CHECK(c.cred_sets == 8 && c.prot_sets == 0 && c.prot_gets == 0);
+    CHECK(c.ptrace == 11);
     CHECK(t.raised_while_running == 0 && t.raised_when_returned == 0);
     CHECK(ctx.copy_len == 123456);
     CHECK(picture[0] == 3 && picture[1] == 10 && picture[123455] == (uint8_t)(123455 * 7 + 3) &&
@@ -713,21 +744,21 @@ int main(void)
     check_untouched(&ctx, "an empty result");
 
     /* When the transfer fails, the call fails: the capture cannot use a
-     * picture it does not have. The fifth transfer of a call without the
+     * picture it does not have. The third transfer of a call without the
      * floating-point registers saved is the copy. */
     ctx.copy_src = FRAME;
     ctx.copy_dst = picture;
     ctx.copy_cap = sizeof(picture);
     call_will_return(77, 0);
-    t.fail_io_at = 5;
+    t.fail_io_at = 3;
     CHECK(inj_call_wait(&ctx, FN, args, 0, 0) == SL_CALL_ERROR);
     CHECK(ctx.copy_len == 0);
     check_untouched(&ctx, "a picture that could not be copied");
 
-    /* A setup step that fails: the function is never run. The third transfer
-     * writes the trap byte. */
+    /* A setup step that fails: the function is never run. The second
+     * transfer writes the return address to the stack. */
     call_will_return(78, 0);
-    t.fail_io_at = 3;
+    t.fail_io_at = 2;
     c0 = take_counts();
     CHECK(sl_inject_call_fast(&ctx, FN, args) == SL_CALL_ERROR);
     CHECK(since(c0).ptrace > 0);
@@ -814,8 +845,8 @@ int main(void)
 
     /* 8. A frame as the capture makes it: a key picture request, a picture
      * with the copy, and one read of audio. Per frame, the credentials are
-     * changed sixteen times and the protection six times, and nothing is
-     * read from the kernel again. */
+     * changed sixteen times and no protection at all, and nothing is read
+     * from the kernel again. */
     c0 = take_counts();
     call_will_return(0, 0);
     CHECK(sl_inject_call_fast(&ctx, FN, args) == 0);
@@ -828,8 +859,9 @@ int main(void)
     call_will_return(8192, 0);
     CHECK(sl_inject_call_fast(&ctx, FN, args) == 8192);
     c = since(c0);
-    CHECK(c.calls == 3 && c.cred_sets == 16 && c.prot_sets == 6);
+    CHECK(c.calls == 3 && c.cred_sets == 16 && c.prot_sets == 0);
     CHECK(c.prot_gets == 0 && c.cred_reads == 0);
+    CHECK(c.ptrace == 25);
     check_untouched(&ctx, "a frame");
 
     /* 9. A credential write that fails once in a restore is tried again: the
@@ -842,41 +874,62 @@ int main(void)
     CHECK(k.n_cred == 6);
     k.fail_cred_at = 0;
 
-    /* The protection cannot be put back: the call fails. The next call puts
-     * it back to the protection read when the payload first called, which it
-     * still knows. */
-    k.fail_prot_at = 2;
-    k.n_prot = 0;
-    call_will_return(2, 0);
-    CHECK(sl_inject_call_fast(&ctx, FN, args) == SL_CALL_ERROR);
-    CHECK(k.prot == (PROT_READ | PROT_WRITE | PROT_EXEC));
-    k.fail_prot_at = 0;
-    call_will_return(3, 0);
-    CHECK(sl_inject_call_fast(&ctx, FN, args) == 3);
-    CHECK(k.prot == (PROT_READ | PROT_WRITE));
-    check_untouched(&ctx, "a call after the protection could not be put back");
-
-    /* A protection read that fails, as it could on the first call: the call
-     * is not made, and the next one reads again. */
+    /* 10. A function in code that has no int3 near it: the pages around it
+     * are read once, none is used, and the calls go through the scratch
+     * window as before: its trap byte is written and put back, and the window
+     * is made executable and put back. */
     {
-        sl_inject fresh;
+        sl_inject win;
         int saved = k.prot;
-        CHECK(sl_inject_begin("target", &fresh) == 0);
-        k.prot = -1;
-        call_will_return(4, 0);
+        CHECK(sl_inject_begin("target", &win) == 0);
         c0 = take_counts();
-        CHECK(fresh.prot_known == 0);
-        CHECK(sl_inject_call_fast(&fresh, FN, args) == SL_CALL_ERROR);
-        CHECK(fresh.prot_known == 0);
-        CHECK(since(c0).ptrace == 0);
+        call_will_return(4, 0);
+        CHECK(sl_inject_call_fast(&win, FN_PLAIN, args) == 4);
+        CHECK(win.code_trap == 0 && win.code_trap_none == 1);
+        CHECK(win.prot_known == 1);
+        CHECK(memcmp(t.args, args, sizeof(args)) == 0 && t.started == 1);
+        c = since(c0);
+        /* One protection read for each page around the function and one for
+         * the window; a window to read the page that is executable, and one
+         * for the call. */
+        CHECK(c.calls == 1 && c.cred_sets == 8 && c.prot_sets == 2);
+        CHECK(c.prot_gets == 2 * SL_CODE_TRAP_PAGES && c.ptrace == 12);
+        check_untouched(&win, "a call through the scratch window");
+
+        /* The protection cannot be put back: the call fails. The next call
+         * puts it back to the protection read when the payload first called
+         * through the window, which it still knows. */
+        k.fail_prot_at = 2;
+        k.n_prot = 0;
+        call_will_return(2, 0);
+        CHECK(sl_inject_call_fast(&win, FN_PLAIN, args) == SL_CALL_ERROR);
+        CHECK(k.prot == (PROT_READ | PROT_WRITE | PROT_EXEC));
+        k.fail_prot_at = 0;
+        call_will_return(3, 0);
+        CHECK(sl_inject_call_fast(&win, FN_PLAIN, args) == 3);
+        CHECK(k.prot == (PROT_READ | PROT_WRITE));
+        check_untouched(&win, "a call after the protection could not be put back");
+
+        /* A protection read that fails, as it could on the first call through
+         * the window: the call is not made, and the next one reads again. */
+        win.prot_known = 0;
+        k.prot = -1;
+        call_will_return(5, 0);
+        c0 = take_counts();
+        CHECK(sl_inject_call_fast(&win, FN_PLAIN, args) == SL_CALL_ERROR);
+        CHECK(win.prot_known == 0);
         CHECK(t.started == 0);
         k.prot = saved;
-        CHECK(sl_inject_call_fast(&fresh, FN, args) == 4);
-        CHECK(fresh.prot_known == 1);
+        CHECK(sl_inject_call_fast(&win, FN_PLAIN, args) == 5);
+        CHECK(win.prot_known == 1);
         check_kernel_clean();
-        sl_inject_end(&fresh);
-        /* That detached the target: attach again. */
+        sl_inject_end(&win);
+        /* That detached the target: attach again. The new context looks for
+         * an int3 again and finds the one in FN's page. */
         CHECK(sl_inject_begin("target", &ctx) == 0);
+        call_will_return(8192, 0);
+        CHECK(sl_inject_call_fast(&ctx, FN, args) == 8192);
+        CHECK(ctx.code_trap == FN_INT3);
     }
     check_untouched(&ctx, "after attaching again");
 
@@ -949,7 +1002,8 @@ int main(void)
         CHECK(sl_inject_call_fast(&ctx, FN, args) == 9);
         sl_inject_get_counts(&n);
         CHECK(n.cpu_cred_ns > before[0]);
-        CHECK(n.cpu_prot_ns > before[1]);
+        /* No protection is changed for these calls. */
+        CHECK(n.cpu_prot_ns == before[1]);
         CHECK(n.cpu_ptrace_ns > before[2]);
         CHECK(n.cpu_other_ns > before[4]);
         CHECK(g_timing == 0);

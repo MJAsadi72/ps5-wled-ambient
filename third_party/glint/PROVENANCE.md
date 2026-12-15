@@ -57,10 +57,20 @@ files:
   changes and polls made, and the CPU time of the parts of the sampled calls.
 - `inject.c` reads what does not change once, not for every call (local
   modification): the protection of the scratch window when the payload first
-  calls the target through it, and the payload's own authid and caps. Every call still puts the protection and the credentials
+  calls the target through it, and the payload's own authid and caps. Every
+  call through the window still puts the protection and the credentials
   back. A call whose credentials could not be given back makes the next call
   refuse if it has not read the payload's own credentials yet, rather than
   take the debugger's for them.
+- `inject.c`, `inject.h`: the target returns from a call to an int3 in its
+  own code where one is found (`find_code_trap()`; `code_trap` and
+  `code_trap_none` in `sl_inject`), in a page the kernel reports as
+  executable among those around the first function called. Nothing is then
+  written to the target but the return address on its stack, and no page's
+  protection is changed. Upstream writes an int3 into the scratch window and
+  makes the window executable for each call; that is the fallback when no
+  such byte is found, and `capture_ps5.c` logs which of the two the calls
+  use.
 - `capture_ps5.c` passes that expected duration for `ReadVideo`: how long the
   previous calls took, less a margin.
 - `capture_ps5.c` registers the capture thread at start and adds the CPU
