@@ -1,5 +1,14 @@
 # Changelog
 
+## 1.0.1 (2026-12-18)
+
+- Payload Manager custom source: every release publishes a `payloads.json`
+  catalog (name, version, download URL, SHA-256 checksum) as a release asset
+  and keeps the copy on `master` current, so the payload can be installed
+  and updated from the console by adding
+  `https://raw.githubusercontent.com/MJAsadi72/ps5-wled-ambient/master/payloads.json`
+  in Payload Manager under Settings → Manage Sources.
+
 ## 1.0.0 (2026-12-18)
 
 - Initial PS5 payload: H.264 capture (Glint `libSceAvcap2`), per-LED sampling, WLED DDP.

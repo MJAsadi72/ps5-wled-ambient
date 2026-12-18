@@ -13,7 +13,7 @@ endif
 include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
 endif
 
-VERSION  := 1.0.0
+VERSION  := 1.0.1
 PS5_HOST ?= ps5
 PS5_PORT ?= 9021
 
