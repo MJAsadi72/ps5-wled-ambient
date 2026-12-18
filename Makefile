@@ -5,10 +5,13 @@
 #   make
 #   make deploy PS5_HOST=192.168.1.20
 
+# `make version` answers without the SDK; every other target needs it.
+ifneq ($(MAKECMDGOALS),version)
 ifndef PS5_PAYLOAD_SDK
 $(error PS5_PAYLOAD_SDK is undefined: point it at the installed ps5-payload-sdk)
 endif
 include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
+endif
 
 VERSION  := 1.0.0
 PS5_HOST ?= ps5
@@ -60,4 +63,7 @@ clean:
 distclean: clean
 	rm -rf deps/ps5
 
-.PHONY: all deps dist deploy clean distclean
+version:
+	@echo $(VERSION)
+
+.PHONY: all deps dist deploy clean distclean version

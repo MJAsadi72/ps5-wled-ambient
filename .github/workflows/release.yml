@@ -1,0 +1,74 @@
+# Builds the release ELF and publishes a GitHub release when a vX.Y.Z tag is
+# pushed. The tag must match VERSION in the Makefile (the ELF is named after
+# it), and the release notes are taken from the matching CHANGELOG.md section.
+
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: Build and release
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 nasm wget unzip
+
+      - name: Install PS5 payload SDK
+        run: |
+          wget -q https://github.com/ps5-payload-dev/sdk/releases/latest/download/ps5-payload-sdk.zip
+          unzip -q -d "$HOME/ps5" ps5-payload-sdk.zip
+          echo "PS5_PAYLOAD_SDK=$HOME/ps5/ps5-payload-sdk" >> "$GITHUB_ENV"
+
+      - name: Host tests (layout math, CPU accounting, injector model)
+        run: make -f Makefile.host check
+
+      - name: Check tag matches Makefile version
+        run: |
+          VERSION="$(make -s version)"
+          if [ "$VERSION" != "${GITHUB_REF_NAME#v}" ]; then
+            echo "Tag ${GITHUB_REF_NAME} does not match Makefile VERSION $VERSION" >&2
+            echo "Bump VERSION in the Makefile, or retag as v$VERSION." >&2
+            exit 1
+          fi
+          echo "VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Build release payload
+        run: |
+          make deps
+          make dist
+
+      - name: Release notes from CHANGELOG.md
+        run: |
+          awk -v ver="$VERSION" '
+            /^## / {
+              if (found) exit
+              if ($0 == "## " ver || index($0, "## " ver " ") == 1) found = 1
+              next
+            }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          if [ ! -s "$RUNNER_TEMP/release-notes.md" ]; then
+            echo "No CHANGELOG.md section found for $VERSION" >&2
+            exit 1
+          fi
+          cat "$RUNNER_TEMP/release-notes.md"
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            --title "WledAmbient $VERSION" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" \
+            dist/WledAmbient-*.elf dist/SHA256SUMS
