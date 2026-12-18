@@ -24,11 +24,19 @@ Design notes and implementation status: [`docs/PLAN.md`](docs/PLAN.md).
 ## Install
 
 1. **Glint gate (once):** after jailbreak, load **[Glint](https://github.com/MiladRTX/Glint)** from Home and open `http://<ps5-ip>:7231`. If there is no picture, capture is broken on your firmware — fix that before this project. Reboot before step 2.
-2. Download **`WledAmbient-<version>-ps5.elf`** from the [latest release](https://github.com/MJAsadi72/ps5-wled-ambient/releases/latest) and verify it against `SHA256SUMS`:
+2. Install the payload on the console — from **Payload Manager** (recommended) or by hand:
+
+   **Payload Manager (custom source):** in the dashboard, open **Settings** → **Manage Sources** → **Add Source** and add
+   ```
+   https://raw.githubusercontent.com/MJAsadi72/ps5-wled-ambient/master/payloads.json
+   ```
+   WledAmbient then appears in the catalog under **Utilities & Tools**, with its version and SHA-256 checksum. Install it from there and optionally add it to **Autoload** so it starts with the manager. The catalog updates itself on every release.
+
+   **By hand:** download **`WledAmbient-<version>-ps5.elf`** from the [latest release](https://github.com/MJAsadi72/ps5-wled-ambient/releases/latest) and verify it against `SHA256SUMS`:
    ```sh
    sha256sum -c SHA256SUMS
    ```
-3. Put it on the console — either with Payload Manager:
+   Then copy it to the console — either with Payload Manager:
    ```
    WledAmbient-<version>-ps5.elf → /data/pldmgr/payloads/local/wledambient/
    ```
@@ -36,8 +44,8 @@ Design notes and implementation status: [`docs/PLAN.md`](docs/PLAN.md).
    ```sh
    nc -q0 <ps5-ip> 9021 < WledAmbient-<version>-ps5.elf
    ```
-4. From **Home**, load the payload. In Payload Manager's **Active Processes** it is listed as **`WledAmbient.elf`** (the process name must end in `.elf`; no need for "show all system processes" with this build).
-5. Open **`http://<ps5-ip>:8240/`** in any browser and do the first-time setup below.
+3. From **Home**, load the payload. In Payload Manager's **Active Processes** it is listed as **`WledAmbient.elf`** (the process name must end in `.elf`; no need for "show all system processes" with this build).
+4. Open **`http://<ps5-ip>:8240/`** in any browser and do the first-time setup below.
 
 With no WLED IP saved, the payload starts **stopped** and only serves the Web UI. With `auto_start_live=1` (the default) and a WLED IP saved, it starts live right away.
 
@@ -127,7 +135,7 @@ make -f Makefile.host deps && make -f Makefile.host
 
 ### Releases
 
-CI runs the host tests and a full PS5 build on every push and pull request. Pushing a tag **`vX.Y.Z`** that matches `VERSION` in the `Makefile` builds the payload and publishes a GitHub release with `WledAmbient-X.Y.Z-ps5.elf`, `SHA256SUMS`, and the matching section of `CHANGELOG.md` as the release notes.
+CI runs the host tests and a full PS5 build on every push and pull request. Pushing a tag **`vX.Y.Z`** that matches `VERSION` in the `Makefile` builds the payload and publishes a GitHub release with `WledAmbient-X.Y.Z-ps5.elf`, `SHA256SUMS`, and the matching section of `CHANGELOG.md` as the release notes. The same run regenerates **`payloads.json`** — the [Payload Manager](https://github.com/itsPLK/ps5-payload-manager) custom-source catalog for that release — attaches it to the release, and keeps the copy on `master` current.
 
 ## Related projects
 

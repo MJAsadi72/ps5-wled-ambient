@@ -32,7 +32,7 @@ jobs:
         run: make -f Makefile.host check
 
       - name: Cache FFmpeg for PS5
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: deps/ps5
           key: ffmpeg-ps5-${{ hashFiles('scripts/build-ffmpeg.sh') }}

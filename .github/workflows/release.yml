@@ -48,6 +48,13 @@ jobs:
           make deps
           make dist
 
+      - name: Generate Payload Manager catalog
+        run: |
+          SHA256="$(cut -d' ' -f1 dist/SHA256SUMS)"
+          scripts/gen-pldmgr-catalog.sh "$GITHUB_REF_NAME" "$SHA256" > "$RUNNER_TEMP/payloads.json"
+          python3 -m json.tool "$RUNNER_TEMP/payloads.json" > /dev/null
+          cat "$RUNNER_TEMP/payloads.json"
+
       - name: Release notes from CHANGELOG.md
         run: |
           awk -v ver="$VERSION" '
@@ -71,4 +78,22 @@ jobs:
           gh release create "$GITHUB_REF_NAME" \
             --title "WledAmbient $VERSION" \
             --notes-file "$RUNNER_TEMP/release-notes.md" \
-            dist/WledAmbient-*.elf dist/SHA256SUMS
+            dist/WledAmbient-*.elf dist/SHA256SUMS "$RUNNER_TEMP/payloads.json"
+
+      # Keep the custom-source catalog on master current, so that
+      # https://raw.githubusercontent.com/MJAsadi72/ps5-wled-ambient/master/payloads.json
+      # always points at the newest release.
+      - name: Publish the catalog to master
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin master
+          git checkout -f -B master origin/master
+          cp "$RUNNER_TEMP/payloads.json" payloads.json
+          git add payloads.json
+          if git diff --cached --quiet; then
+            echo "payloads.json already current"
+            exit 0
+          fi
+          git commit -m "Update the Payload Manager catalog for $GITHUB_REF_NAME"
+          git push origin master
