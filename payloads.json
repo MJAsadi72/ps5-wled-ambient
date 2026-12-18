@@ -1,0 +1,19 @@
+{
+  "name": "PS5 WLED Ambient",
+  "payloads": [
+    {
+      "id": "wledambient",
+      "name": "WledAmbient",
+      "filename": "WledAmbient-1.0.1-ps5.elf",
+      "url": "https://github.com/MJAsadi72/ps5-wled-ambient/releases/download/v1.0.1/WledAmbient-1.0.1-ps5.elf",
+      "description": "Console-only ambilight for jailbroken PS5s: captures the screen and streams the edge colours to WLED over DDP. Built-in Web UI on port 8240; needs a WLED device on the LAN.",
+      "version": "1.0.1",
+      "last_update": "2026-12-18",
+      "category": "Utilities & Tools",
+      "checksum": "179ca05ae15c62b71e7f02ccb5d98c75a03b3fed11e853ae999dc1ce73e7e45b",
+      "author": "MJAsadi72",
+      "source": "https://github.com/MJAsadi72/ps5-wled-ambient",
+      "details_url": "https://raw.githubusercontent.com/MJAsadi72/ps5-wled-ambient/v1.0.1/README.md"
+    }
+  ]
+}
