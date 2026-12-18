@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.0.0 (unreleased)
+## 1.0.0 (2026-12-18)
 
 - Initial PS5 payload: H.264 capture (Glint `libSceAvcap2`), per-LED sampling, WLED DDP.
 - Universal layout: all UAL start corners, up to 512 LEDs.

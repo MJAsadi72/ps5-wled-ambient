@@ -1,60 +1,64 @@
 # PS5 WLED Ambient
 
-Design and implementation status: [`docs/PLAN.md`](docs/PLAN.md).
+[![Release](https://img.shields.io/github/v/release/MJAsadi72/ps5-wled-ambient?sort=semver)](https://github.com/MJAsadi72/ps5-wled-ambient/releases)
+[![CI](https://github.com/MJAsadi72/ps5-wled-ambient/actions/workflows/ci.yml/badge.svg)](https://github.com/MJAsadi72/ps5-wled-ambient/actions/workflows/ci.yml)
+[![License: GPL-3.0](https://img.shields.io/badge/license-GPL--3.0-blue)](LICENSE)
 
-Console-only ambilight for a **jailbroken PS5**: captures the system encoder picture (same path as [Glint](https://github.com/MiladRTX/Glint) and [ps5-hue-ambient](https://github.com/marioRelajao/ps5-hue-ambient)), samples your **per-edge LED layout**, and streams to **WLED over DDP**. No PC in the loop.
+Console-only **ambilight** for a **jailbroken PS5**: it captures the picture the console's own encoder produces, samples the edges for your LED layout, and streams the colours to **WLED** over DDP. No PC in the loop.
 
-Pairs with [Universal Ambient Light](https://github.com/vasmarfas/universal-ambient-light) on Android/TV for calibration: copy your WLED IP, color order, and LED counts into this project’s config (or use the built-in Web UI).
+- **Runs on the console** as a payload — same capture path as [Glint](https://github.com/MiladRTX/Glint) and [ps5-hue-ambient](https://github.com/marioRelajao/ps5-hue-ambient)
+- **Any layout** up to **512** LEDs: start in any corner, clockwise or counterclockwise — the same options as [Universal Ambient Light](https://github.com/vasmarfas/universal-ambient-light)
+- **Built-in Web UI** at `http://<ps5-ip>:8240/` — visual layout editor, colour tuning, start/stop
+
+Design notes and implementation status: [`docs/PLAN.md`](docs/PLAN.md).
 
 ## What you need
 
-- Jailbroken PS5 (tested path: **firmware 12.70** — run the [Glint](https://github.com/MiladRTX/Glint) gate test first on your FW)
-- WLED on the same LAN (DDP port **4048** by default)
-- LED layout: any total up to **512** LEDs (`led_count_top/right/bottom/left` must sum to WLED length)
-- **Start anywhere on the frame**: `led_start_corner` = `top_left`, `top_right`, `bottom_left`, `bottom_right`, or `bottom_center` (alias `bottom_middle`), with `led_direction` = `clockwise` or `counterclockwise` — same options as Universal Ambient Light
-- Linux build host with [PS5 payload SDK](https://github.com/ps5-payload-dev/sdk)
+| | |
+|---|---|
+| **Jailbroken PS5** | Tested path: firmware **12.70** — run the Glint gate first (step 1 below). Glint is officially tested on 13.60, with community reports on 12.40 |
+| **WLED** on the same LAN | DDP port **4048** by default |
+| **LED strip** | Any total up to **512** LEDs; the per-side counts must sum to your WLED "Length" |
+| **A way to load payloads** | [Payload Manager](https://github.com/itsPLK/ps5-payload-manager), or `nc` / FTP from another machine |
 
-## Quick start (console)
+## Install
 
-1. **Glint gate (once):** After jailbreak, load **Glint** from Home, open `http://<ps5-ip>:7231`. If there is no picture, fix capture before this project. Reboot before step 2.
-2. Build and send the ELF (see [Build](#build)), or copy from a release.
-3. From **Home**, load **`WledAmbient-1.0.0-ps5.elf`**. With no WLED IP saved it starts **stopped** and the Web UI stays up; with `auto_start_live=1` (the default) and a WLED IP saved, it starts live right away.
-4. Open **`http://<ps5-ip>:8240/`** — set WLED IP and LED counts on the layout screen, **Save**, then **Preview layout** (solid edge colours) or **Start ambilight** (live capture). **Stop** turns the strip off without exiting the payload.
+1. **Glint gate (once):** after jailbreak, load **[Glint](https://github.com/MiladRTX/Glint)** from Home and open `http://<ps5-ip>:7231`. If there is no picture, capture is broken on your firmware — fix that before this project. Reboot before step 2.
+2. Download **`WledAmbient-<version>-ps5.elf`** from the [latest release](https://github.com/MJAsadi72/ps5-wled-ambient/releases/latest) and verify it against `SHA256SUMS`:
+   ```sh
+   sha256sum -c SHA256SUMS
+   ```
+3. Put it on the console — either with Payload Manager:
+   ```
+   WledAmbient-<version>-ps5.elf → /data/pldmgr/payloads/local/wledambient/
+   ```
+   or straight to the ELF loader:
+   ```sh
+   nc -q0 <ps5-ip> 9021 < WledAmbient-<version>-ps5.elf
+   ```
+4. From **Home**, load the payload. In Payload Manager's **Active Processes** it is listed as **`WledAmbient.elf`** (the process name must end in `.elf`; no need for "show all system processes" with this build).
+5. Open **`http://<ps5-ip>:8240/`** in any browser and do the first-time setup below.
 
-### Web UI
+With no WLED IP saved, the payload starts **stopped** and only serves the Web UI. With `auto_start_live=1` (the default) and a WLED IP saved, it starts live right away.
 
-Visual layout editor (TV + strip preview): corner start, per-side LED counts, direction, offset, and colour tuning. Status shows `stopped`, `layout_test`, or `live`.
+### First-time setup (Web UI)
 
-Config file path: `/data/wled-ambient/config.ini`  
-Log: `/data/wled-ambient/log.txt`  
-Stop: upload an empty file to `/data/wled-ambient/stop` (FTP)
+The layout screen shows a TV and strip preview:
 
-### Payload Manager
+1. Enter your **WLED IP** and the **LED count per side** (top / right / bottom / left — the sum must match your WLED length).
+2. Pick the **start corner** — `top_left`, `top_right`, `bottom_left`, `bottom_right`, or `bottom_center` (alias `bottom_middle`) — and the **direction**, `clockwise` or `counterclockwise`, matching where LED 0 physically sits on your strip.
+3. **Save**, then **Preview layout**: the strip lights up in solid edge colours so you can check the mapping.
+4. **Start ambilight** to begin live capture. **Stop** turns the strip off without exiting the payload.
 
-- `WledAmbient-1.0.0-ps5.elf` → `/data/pldmgr/payloads/local/wledambient/`
-- **Active Processes** lists the running payload as **`WledAmbient.elf`** (process name must end in `.elf` for [Payload Manager](https://github.com/itsPLK/ps5-payload-manager); no need for “show all system processes” when this build is loaded).
+Tip: [Universal Ambient Light](https://github.com/vasmarfas/universal-ambient-light) on Android/TV can calibrate your setup — copy its WLED IP, colour order and LED counts into the Web UI.
 
-Or: `nc -q0 <ps5-ip> 9021 < WledAmbient-1.0.0-ps5.elf`
+### Everyday use
 
-**Do not** run Glint and WledAmbient at the same time (one encoder consumer).
-
-## Build
-
-```sh
-export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk   # needs nasm on the build machine
-cd ps5-wled-ambient
-make deps          # FFmpeg for PS5, once (~minutes)
-make               # build/WledAmbient-1.0.0-ps5.elf
-make deploy PS5_HOST=192.168.x.x
-```
-
-Host tests (layout math, no console):
-
-```sh
-make -f Makefile.host check
-# Full host binary (needs: make -f Makefile.host deps):
-make -f Makefile.host deps && make -f Makefile.host
-```
+- **Auto-start:** with `auto_start_live=1` the lights come on as soon as the payload loads. Load it after each jailbreak/reboot, e.g. from Payload Manager.
+- **Stop:** the **Stop** button in the Web UI, or upload an empty file to `/data/wled-ambient/stop` (FTP).
+- **Config:** `/data/wled-ambient/config.ini` — edit over FTP; changes are picked up every `config_reload_check_seconds` (default 5).
+- **Log:** `/data/wled-ambient/log.txt` — status every 30 s, capture stats every 10 s.
+- **Do not** run Glint and WledAmbient at the same time (one encoder consumer).
 
 ## Configuration
 
@@ -69,7 +73,12 @@ See [`config/wled_ambient.ini.example`](config/wled_ambient.ini.example). Keys m
 | `capture` | `capture_height` (720 / 1080 / **1440 experimental**), `sample_hz`, `capture_bitrate`, `capture_audio_drain`, `hfr_off`, `idle_timeout_s` |
 | `webui` | `webui_enable`, `webui_port`, `auto_start_live` (begin capture when payload loads) |
 
-Live reload: change `config_reload_check_seconds` (default 5).
+## Troubleshooting
+
+- **No picture at all** — run the Glint gate (Install, step 1). If Glint shows no picture on your firmware, WledAmbient cannot capture either.
+- **Lights stop mid-game** (Home opened during a game) — Glint-class issue; capture may stop until reboot. The lights idle after `idle_timeout_s` and resume when capture returns.
+- **Colours differ from the TV in HDR** — the encoder picture is SDR; the lights follow that, not the TV's HDR tone map.
+- **Running a 120 Hz display** — capture is 60 Hz (same as Glint); the payload can turn **120 Hz Output** off while running (`hfr_off=1`, default).
 
 ### Lower CPU load
 
@@ -92,9 +101,33 @@ Two things are set in the build, not in the config: the encoder is held to a qua
 ## Limits
 
 - **60 Hz** encoder capture (same as Glint). Payload can turn **120 Hz Output** off while running.
-- **HDR:** encoder is SDR; colors follow that picture, not the TV’s HDR tone map.
+- **HDR:** encoder is SDR; colors follow that picture, not the TV's HDR tone map.
 - **Home mid-game:** capture may stop until reboot (Glint-class issue); lights idle after `idle_timeout_s`.
 - **Firmware:** Glint officially tested on 13.60; community reports on 12.40. **12.70:** use Glint gate on your console.
+
+## Building from source
+
+```sh
+export PS5_PAYLOAD_SDK=/opt/ps5-payload-sdk   # needs nasm on the build machine
+cd ps5-wled-ambient
+make deps          # FFmpeg for PS5, once (~minutes)
+make               # build/WledAmbient-1.0.0-ps5.elf
+make deploy PS5_HOST=192.168.x.x
+```
+
+The SDK comes from [ps5-payload-dev/sdk](https://github.com/ps5-payload-dev/sdk) (binary distribution in its releases). `make dist` builds the stripped release ELF plus `SHA256SUMS` into `dist/`.
+
+Host tests (layout math, injector model — no console or SDK needed):
+
+```sh
+make -f Makefile.host check
+# Full host binary (needs: make -f Makefile.host deps):
+make -f Makefile.host deps && make -f Makefile.host
+```
+
+### Releases
+
+CI runs the host tests and a full PS5 build on every push and pull request. Pushing a tag **`vX.Y.Z`** that matches `VERSION` in the `Makefile` builds the payload and publishes a GitHub release with `WledAmbient-X.Y.Z-ps5.elf`, `SHA256SUMS`, and the matching section of `CHANGELOG.md` as the release notes.
 
 ## Related projects
 
