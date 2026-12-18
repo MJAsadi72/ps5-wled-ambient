@@ -15,7 +15,7 @@ jobs:
     name: Host tests + PS5 build
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: Install toolchain
         run: |
